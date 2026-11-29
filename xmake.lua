@@ -27,6 +27,12 @@ if is_plat("windows") then
     -- Silence the MSVC CRT's deprecation warning for standard C functions such
     -- as 'std::getenv'; the standard names are used deliberately.
     add_defines("_CRT_SECURE_NO_WARNINGS")
+    -- The MSVC STL refuses a clang older than the newest it was tested with, and the Windows
+    -- images' Visual Studio moves ahead of the LLVM the packages pin: it asks for clang 22
+    -- where the packages carry 21.1.0. This is the STL's own opt-out of that check, so the
+    -- build does not stop on the version a machine's STL happens to be tested with; drop it
+    -- when the LLVM packages carry a clang the STL accepts.
+    add_defines("_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH")
 end
 
 includes("scripts/xmake_**.lua")
