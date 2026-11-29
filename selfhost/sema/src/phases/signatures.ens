@@ -39,6 +39,7 @@ import QuotedCode from model.typenames;
 import model.types;
 import Type from model.types;
 import ErrorType from model.types;
+import StringType from model.types;
 import OptionalType from model.types;
 import ArrayType from model.types;
 import FunctionType from model.types;
@@ -596,6 +597,23 @@ public final class SignatureCollector {
                         + "task may run. Write 'shared' before the function type, as in "
                         + "'{written}'.", parameterSpan);
                 }
+                if (bare is FunctionType && bare.declaresThrows()) {
+                    let plain = store.functionOf(bare.parameterTypes(), bare.returnType(), [],
+                        bare.isShared());
+                    string written = this.names().of(plain);
+                    if (parameterType is OptionalType) {
+                        written = "({written})?";
+                    }
+                    this.fileReporter.report("Parameter '{parameterName}' of external function "
+                        + "'{name}' has type {this.names().quoted(parameterType)}, and a C "
+                        + "function cannot call a function that throws, because a throwing "
+                        + "function's code takes one more argument, the slot the thrown value is "
+                        + "written through, which C never passes. Write the function type "
+                        + "without 'throws', as in '{written}'.", parameterSpan);
+                }
+                if (bare is FunctionType) {
+                    this.checkCallbackSignature(bare, parameterName, name, parameterSpan);
+                }
                 if (bare is ArrayType) {
                     if (isOut) {
                         this.fileReporter.report("Out parameter '{parameterName}' of '{name}' has "
@@ -654,6 +672,38 @@ public final class SignatureCollector {
         }
         this.moduleContext.functions().add(new FunctionEntry(signature, Visibility.Private, true,
             null, library));
+    }
+
+    // A function the C library calls takes C's own arguments and returns a C value, so everything
+    // it takes and gives back is one machine value: a primitive or an external handle. A string,
+    // an array or an object would reach the lambda as the pointer C holds, which is not the value
+    // Ens reads.
+    checkCallbackSignature(FunctionType callback, string parameterName, string name, Span span) {
+        for (let taken in callback.parameterTypes()) {
+            if (callbackCrossing(taken)) {
+                continue;
+            }
+            if (taken is StringType) {
+                this.fileReporter.report("Parameter '{parameterName}' of external function "
+                    + "'{name}' takes a function whose parameter has type "
+                    + "{this.names().quoted(taken)}, and the C library passes the bytes of a C "
+                    + "string, not an Ens string. Give that parameter an external type and copy "
+                    + "the bytes in the function with 'fromCString()'.", span);
+                continue;
+            }
+            this.fileReporter.report("Parameter '{parameterName}' of external function '{name}' "
+                + "takes a function whose parameter has type {this.names().quoted(taken)}, and "
+                + "only a primitive such as 'long', or an external type, crosses the C boundary "
+                + "as the value the function runs with. Change that parameter's type.", span);
+        }
+        let returned = callback.returnType();
+        if (types.isVoidType(returned) || callbackCrossing(returned)) {
+            return;
+        }
+        this.fileReporter.report("Parameter '{parameterName}' of external function '{name}' "
+            + "takes a function that returns {this.names().quoted(returned)}, and C expects only "
+            + "what crosses as one machine value: a primitive such as 'int', or an external "
+            + "type. Change the function's result type.", span);
     }
 
     // A refused import holds no name, so it never collides.
@@ -1033,6 +1083,15 @@ abiScalar(Type type) -> bool {
         };
     }
     return false;
+}
+
+// What a function the C library calls takes and gives back: one machine value, so a scalar, or an
+// external handle that may be null, whose absence is the null pointer.
+callbackCrossing(Type type) -> bool {
+    if (abiScalar(type)) {
+        return true;
+    }
+    return type is OptionalType && type.inner() is ExternalType;
 }
 
 // The one-level spelling in quotes to write for a type nullable at more than one level, which cannot cross

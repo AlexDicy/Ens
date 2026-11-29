@@ -2076,6 +2076,10 @@ read(HANDLE h, byte[] buf) -> uint {
 - The `out` modifier marks a parameter the C function writes back to. At the call site, the caller passes an initialized local variable as `out name`. The variable's type must match the declared parameter type exactly.
 - A `string` argument is converted automatically to a NUL-terminated UTF-8 buffer at the call boundary. The C function must not retain that pointer past the call.
 - To read a NUL-terminated C string that a C function hands back as a foreign handle, call `fromCString` from the `@std.ffi` module: it accepts a value of any external type and copies the bytes the handle points to into a new Ens string, returning `string?`. A null handle returns `null`, so an unset value stays distinct from an empty one. Freeing the C buffer stays the caller's responsibility.
+- A function value passed to a C function crosses as a code pointer the library can call, which the compiler builds from the lambda written at that call site, so the value must be a lambda that captures nothing written where the call is: C is handed the function's code alone and can reach nothing the function kept.
+- A `null` passed for a parameter whose function type is nullable crosses as the null pointer, which the library reads as no callback.
+- A parameter of an `external` function that takes a function value cannot be a function type that declares `throws`, because a throwing function's code takes one more argument, the slot the thrown value is written through, which C never passes.
+- What a C library hands the function it calls through such a parameter crosses as one machine value, so that function's parameters and its result are a primitive such as `long`, or an external type, and an external handle that may be null is one pointer: a `string`, an array or an object would reach the function as the pointer C holds, which is not the value Ens reads.
 
 Memory is managed automatically through Automatic Reference Counting (ARC).
 
