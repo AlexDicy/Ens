@@ -822,8 +822,15 @@ task("test")
         -- the native archive, built every run. The build is incremental. A run whose bridge
         -- sources are unchanged pays nothing for it. A run that skipped it would link every fixture
         -- through whatever archive an earlier build left behind.
+        -- the child is not given this run's standard input to answer a toolchain prompt with, so
+        -- it is told the answer: -y when the run was, and when no terminal can answer at all.
         local function buildNativeArchive()
-            os.execv("xmake", {"build", "ens-llvm"})
+            local argv = {"build", "-P", os.projectdir()}
+            if option.get("yes") or not io.stdin:isatty() then
+                table.insert(argv, "-y")
+            end
+            table.insert(argv, "ens-llvm")
+            os.execv("xmake", argv)
             if not os.isfile(native_archive) then
                 os.raise("Could not locate the native archive at " .. native_archive)
             end
