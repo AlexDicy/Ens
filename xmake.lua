@@ -6,7 +6,8 @@ add_rules("plugin.vsxmake.autoupdate")
 -- xmake adds; the bridge itself gets the version through its toolchain below, and the suite builds
 -- `ens` for the version the archive's members carry. It is written out in every add_requires line
 -- rather than named once, because those lines decide the package cache in CI.
-add_requires("llvm 21.1.0")
+-- llvm 23.1.4 is the compiler the Windows STL accepts; libllvm stays on 21.1.0
+add_requires("llvm 23.1.4")
 add_requires("libllvm 21.1.0", { configs = { lld = true, clang = false, target_x86 = true, target_aarch64 = true, cxflags = is_plat("macosx") and "--target=arm64-apple-macos15.0" or nil } })
 -- LLVM finds zlib and zstd wherever the machine keeps them, so ens-llvm links copies built here
 -- instead, and `ens` does not load whichever ones a machine happens to have.
