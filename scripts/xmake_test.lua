@@ -822,15 +822,17 @@ task("test")
         -- the native archive, built every run. The build is incremental. A run whose bridge
         -- sources are unchanged pays nothing for it. A run that skipped it would link every fixture
         -- through whatever archive an earlier build left behind.
-        -- the child is not given this run's standard input to answer a toolchain prompt with, so
-        -- it is told the answer: -y when the run was, and when no terminal can answer at all.
+        -- the child is given this project by name and as its working directory: `-P` is what stops
+        -- it ascending to an enclosing project, and xmake resolves `build/` against the working
+        -- directory, so the archive only lands where this run looks for it from inside the project.
         local function buildNativeArchive()
-            local argv = {"build", "-P", os.projectdir()}
+            local project = os.projectdir()
+            local argv = {"build", "-P", project}
             if option.get("yes") or not io.stdin:isatty() then
                 table.insert(argv, "-y")
             end
             table.insert(argv, "ens-llvm")
-            os.execv("xmake", argv)
+            os.execv("xmake", argv, {curdir = project})
             if not os.isfile(native_archive) then
                 os.raise("Could not locate the native archive at " .. native_archive)
             end
@@ -1424,12 +1426,12 @@ task("test")
             if not readobj then
                 return {name = name, ok = false, short = "no llvm-readobj in the LLVM package"}
             end
-            -- the linker names itself in '.comment' by version alone, whatever build of LLVM
-            -- this ens carries, so the output is the same bytes from every host
-            local llvm_version = readobj:match("[/\\]llvm[/\\](%d+%.%d+%.%d+)[/\\]")
-            if not llvm_version then
-                return {name = name, ok = false, short = "the LLVM package folder '" .. readobj
-                    .. "' names no version"}
+            -- the linker is lld from the libllvm package, which ens links, so the banner names that
+            -- version; the output is the same bytes from every host
+            local libllvm_root = os.dirs(path.join(global.directory(), "packages", "l", "libllvm", "*", "*"))[1]
+            local llvm_version = libllvm_root and path.filename(path.directory(libllvm_root))
+            if not llvm_version or not llvm_version:match("^%d+%.%d+%.%d+$") then
+                return {name = name, ok = false, short = "the libllvm package names no version"}
             end
             local banner = "Linker: LLD " .. llvm_version
             local failures = {}
@@ -3872,7 +3874,9 @@ main() -> int {
         -- input to answer with, so a prompt would hang the whole run.
         local function run_lsp_build(job)
             local log = path.join(out_dir, job.name .. ".log")
-            local rc = execMerged("xmake", {"build", "-y", "ens-lsp"}, log)
+            local project = os.projectdir()
+            local rc = execMerged("xmake", {"build", "-y", "-P", project, "ens-lsp"}, log,
+                {curdir = project})
             if rc == 0 then
                 return {name = job.name, ok = true}
             end
