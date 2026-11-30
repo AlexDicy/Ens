@@ -373,8 +373,9 @@ endsInNullCheck(BodyChecker checker, Expression condition, bool conditionHolds, 
 final class NullComparison {
     protected Expression node;
     protected bool testHolds;
+    protected bool whole;
 
-    protected constructor(this.node, this.testHolds);
+    protected constructor(this.node, this.testHolds, this.whole);
 }
 
 // The comparison with 'null' in 'condition' that holds only where the place 'path' is null, where
@@ -392,7 +393,34 @@ nullComparison(BodyChecker checker, Expression condition, bool conditionHolds, N
     if (check == null || check.narrowsWhenTrue == conditionHolds || check.path != path) {
         return null;
     }
-    return new NullComparison(core, conditionHolds);
+    return new NullComparison(core, conditionHolds, true);
+}
+
+// The comparison with 'null' that proves the place 'path' is null wherever 'condition' evaluates to
+// 'conditionHolds', found in any operand of the '&&' or '||' that proves it, or null where none does.
+nullProofIn(BodyChecker checker, Expression condition, bool conditionHolds, NarrowingPath path)
+        -> NullComparison? {
+    return nullProofWithin(checker, condition, conditionHolds, path, true);
+}
+
+nullProofWithin(BodyChecker checker, Expression condition, bool conditionHolds, NarrowingPath path,
+                bool whole) -> NullComparison? {
+    Expression core = syntax.unwrapParentheses(condition);
+    if (core is PrefixExpressionNode && core.operator().kind() == SyntaxKind.Exclamation) {
+        return nullProofWithin(checker, core.operand(), !conditionHolds, path, whole);
+    }
+    if (core is BinaryExpressionNode && runsRight(core.operator().kind(), conditionHolds)) {
+        let right = nullProofWithin(checker, core.right(), conditionHolds, path, false);
+        if (right != null) {
+            return right;
+        }
+        return nullProofWithin(checker, core.left(), conditionHolds, path, false);
+    }
+    let found = nullComparison(checker, core, conditionHolds, path);
+    if (found == null) {
+        return null;
+    }
+    return new NullComparison(found.node, found.testHolds, whole);
 }
 
 // Where a read that a test proves null is: the branch of an 'if', the right side of a '&&' or
@@ -415,9 +443,10 @@ public final class NullBranch {
     protected bool comparisonHolds;
     protected bool trueSide;
     protected bool otherWritten;
+    protected bool whole;
 
     protected constructor(this.kind, this.provenBy, this.flippedBy, this.comparisonHolds,
-            this.trueSide, this.otherWritten);
+            this.trueSide, this.otherWritten, this.whole);
 
     public site() -> NullSite {
         return this.kind;
@@ -449,6 +478,11 @@ public final class NullBranch {
 
     public otherBranchWritten() -> bool {
         return this.otherWritten;
+    }
+
+    // Whether the test is the whole condition, not one operand of a '&&' or '||'.
+    public isWhole() -> bool {
+        return this.whole;
     }
 }
 
@@ -506,7 +540,7 @@ nullOperandIn(BodyChecker checker, BinaryExpressionNode node, Expression value, 
         return null;
     }
     bool runsWhenLeftHolds = operator == SyntaxKind.AmpersandAmpersand;
-    let comparison = nullComparison(checker, node.left(), runsWhenLeftHolds, path);
+    let comparison = nullProofIn(checker, node.left(), runsWhenLeftHolds, path);
     if (comparison == null) {
         return null;
     }
@@ -522,7 +556,7 @@ nullOperandIn(BodyChecker checker, BinaryExpressionNode node, Expression value, 
         site = NullSite.RightOfAnd;
     }
     return new NullBranch(site, wording.oneLineSpelling(comparison.node),
-        flippedTest(comparison.node), comparison.testHolds, true, false);
+        flippedTest(comparison.node), comparison.testHolds, true, false, comparison.whole);
 }
 
 // The value of the '?:' 'node' that holds 'value', where it runs only where 'path' is null, or null
@@ -534,7 +568,7 @@ nullTernaryIn(BodyChecker checker, TernaryExpressionNode node, Expression value,
     if (inThen == inElse) {
         return null;
     }
-    let comparison = nullComparison(checker, node.condition(), inThen, path);
+    let comparison = nullProofIn(checker, node.condition(), inThen, path);
     if (comparison == null) {
         return null;
     }
@@ -549,7 +583,7 @@ nullTernaryIn(BodyChecker checker, TernaryExpressionNode node, Expression value,
         return null;
     }
     return new NullBranch(NullSite.TernaryValue, wording.oneLineSpelling(comparison.node),
-        flippedTest(comparison.node), comparison.testHolds, inThen, true);
+        flippedTest(comparison.node), comparison.testHolds, inThen, true, comparison.whole);
 }
 
 // The body of the 'while' 'node' that holds 'value', where it runs only where 'path' is null, or
@@ -559,7 +593,7 @@ nullLoopIn(BodyChecker checker, WhileStatementNode node, Expression value, Narro
     if (!within(value.span(), node.body().span())) {
         return null;
     }
-    let comparison = nullComparison(checker, node.condition(), true, path);
+    let comparison = nullProofIn(checker, node.condition(), true, path);
     if (comparison == null) {
         return null;
     }
@@ -570,7 +604,7 @@ nullLoopIn(BodyChecker checker, WhileStatementNode node, Expression value, Narro
         return null;
     }
     return new NullBranch(NullSite.LoopBody, wording.oneLineSpelling(comparison.node),
-        flippedTest(comparison.node), comparison.testHolds, true, true);
+        flippedTest(comparison.node), comparison.testHolds, true, true, comparison.whole);
 }
 
 // The comparison 'comparison' with its test written the other way round, as 'b != null'.
@@ -600,7 +634,7 @@ nullBranchIn(BodyChecker checker, IfStatementNode statement, Expression value, N
     if (inThen == inElse) {
         return null;
     }
-    let comparison = nullComparison(checker, statement.condition(), inThen, path);
+    let comparison = nullProofIn(checker, statement.condition(), inThen, path);
     if (comparison == null) {
         return null;
     }
@@ -623,7 +657,8 @@ nullBranchIn(BodyChecker checker, IfStatementNode statement, Expression value, N
         return null;
     }
     return new NullBranch(NullSite.IfBranch, wording.oneLineSpelling(comparison.node),
-        flippedTest(comparison.node), comparison.testHolds, inThen, otherWritten);
+        flippedTest(comparison.node), comparison.testHolds, inThen, otherWritten,
+        comparison.whole);
 }
 
 // Whether a part of 'node' that comes before the offset 'at' writes a local or a parameter named for
