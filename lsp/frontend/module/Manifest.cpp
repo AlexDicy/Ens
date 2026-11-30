@@ -168,7 +168,12 @@ private:
             parseNative(manifest);
             return;
         }
-        errorHere("Expected a package item: 'version', 'ens', 'dependency', or 'native'.");
+        if (atWord(u"subsystem")) {
+            parseSubsystem();
+            return;
+        }
+        errorHere("Expected a package item: 'version', 'ens', 'dependency', 'native', or "
+                  "'subsystem'.");
         skipItem();
     }
 
@@ -219,6 +224,18 @@ private:
         }
         expectSemicolon();
         manifest.dependencies.push_back(std::move(dependency));
+    }
+
+    void parseSubsystem() {
+        advance();
+        if (at(SyntaxKind::Identifier)) {
+            advance();
+        } else {
+            errorHere("Expected the subsystem's name, 'console' or 'windows', without quotes.");
+            skipItem();
+            return;
+        }
+        expectSemicolon();
     }
 
     void parseNative(Manifest& manifest) {

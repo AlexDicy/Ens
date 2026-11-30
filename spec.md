@@ -932,6 +932,12 @@ When two packages in one build declare the same native library, the declarations
 Two declarations of a native library are identical when they have the same form (bare, `system`, or a binding block) and, for a block, name the same platforms with the same bindings in any platform order.
 Within one platform the base names must be in the same order, because they are linked in that order.
 
+`subsystem windows;` links the package's programs for the Windows subsystem named windows, so a program started from the desktop has no console window.
+`subsystem console;` is the default and links them for the console subsystem.
+A windowed program started from a terminal has no standard output, so what `print` writes to it is dropped.
+`ens test` always links its runner for the console subsystem, because it reads what the tests print.
+Only the subsystem of the package being built applies: a dependency's `subsystem` line has no effect.
+
 `embed "../shared";` lists a folder outside the package that its sources may embed files from, written relative to the folder of `ens.package` with `/` between folders.
 Only a package whose sources are the user's own may list one: the program, a workspace member or an overridden package.
 A fetched package or the standard library embeds only files inside its own folder, because those are the files it was published with.
