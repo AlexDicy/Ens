@@ -936,6 +936,11 @@ Within one platform the base names must be in the same order, because they are l
 Only a package whose sources are the user's own may list one: the program, a workspace member or an overridden package.
 A fetched package or the standard library embeds only files inside its own folder, because those are the files it was published with.
 
+`subsystem "windows";` links a Windows program so that it starts with no console window, as a program started from Explorer or a scheduled task does.
+`subsystem "console";` is the default, and a package with no `subsystem` line is a console program.
+Only the package being built reads it, so a dependency's line does not change the program, and other platforms ignore it.
+A windowed program that a terminal starts has no standard output, and `print` writes nothing to a console the program opens later.
+
 ---
 
 The toolchain is one command, `ens`, with a subcommand for each thing it does.
