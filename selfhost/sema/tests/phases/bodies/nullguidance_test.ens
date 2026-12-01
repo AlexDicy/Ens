@@ -1115,6 +1115,55 @@ test "a value read through '?.' or '?[' names the value in front of the '?'" {
     try testing.assertEqual(reported.length, 6L);
 }
 
+// A value declared nullable at two levels whose value here proves every level present takes '?.' and
+// '?[' through the type narrowing proved, and the operators still answer one level of null, so a
+// fallback completes them.
+test "a nested value whose every level is present still takes '?'" {
+    let analysis = try sema_support.analyzeOne("class Label \{\n"
+        + "    string text;\n"
+        + "\n"
+        + "    protected constructor(this.text = \"\");\n"
+        + "\n"
+        + "    protected trim() -> string \{\n"
+        + "        return this.text;\n"
+        + "    \}\n"
+        + "}\n"
+        + "main() -> int \{\n"
+        + "    Label?? label = new Label(\"text\");\n"
+        + "    string read = label?.text ?? \"\";\n"
+        + "    string trimmed = label?.trim() ?? \"\";\n"
+        + "    long size = label?.text?.length ?? 0;\n"
+        + "    string[]?? rows = [\"a\"];\n"
+        + "    string first = rows?[0] ?? \"\";\n"
+        + "    return 0;\n"
+        + "}\n");
+    try sema_support.assertNoDiagnostics(analysis.bodyDiagnostics());
+}
+
+// A method reached through '?' on a value that can never be null is named as a call, not as the
+// method's name, which is not a value.
+test "the fix for a method behind an unneeded '?' names the call" {
+    let analysis = try sema_support.analyzeOne("class Label \{\n"
+        + "    string text;\n"
+        + "\n"
+        + "    protected constructor(this.text = \"\");\n"
+        + "\n"
+        + "    protected trim() -> string \{\n"
+        + "        return this.text;\n"
+        + "    \}\n"
+        + "}\n"
+        + "main() -> int \{\n"
+        + "    Label label = new Label(\"text\");\n"
+        + "    let trimmed = label?.trim() ?? \"\";\n"
+        + "    return 0;\n"
+        + "}\n");
+    let reported = analysis.bodyDiagnostics();
+    string file = "/proj/src/main.ens";
+    try sema_support.assertDiagnostic(reported, 0, file,
+        "'label' has type 'Label', which can never be null, so it needs no '?.'. Write 'label.trim()'.");
+    try testing.assertEqual(reported.length, 1L);
+}
+
 // '++' and '--' on a nullable number with no fix to give end after the refusal.
 test "'++' on a nullable number with no fix ends after the refusal" {
     let analysis = try sema_support.analyzeOne("class Box \{\n"
@@ -1673,7 +1722,8 @@ test "a value of another type gets the conversion that keeps it or the declarati
             + "'double?' instead.",
         "'box.small' has type 'short', but the value assigned to it has type 'long'. Write 'big as short' if "
             + "'big' is from -32768 to 32767, or declare field 'small' of 'Box' as a 'long'.",
-        "Element 2 has type 'long', but the elements of this array have type 'int'. Write '2L as int'."];
+        "Element 2 has type 'long', but the elements of this array have type 'int'. Write '2' instead "
+            + "of '2L'."];
     for (let message in expected) {
         bool reported = false;
         for (let diagnostic in found) {
@@ -1684,6 +1734,37 @@ test "a value of another type gets the conversion that keeps it or the declarati
         try testing.assertTrue(reported, "expected the diagnostic '{message}'");
     }
     try testing.assertEqual(found.length, 13L);
+}
+
+// A narrower integer place takes the number a wide literal names, so its fix writes the literal
+// again without the 'L' rather than converting it.
+test "a wide integer literal that fits is written again without its 'L'" {
+    let analysis = try sema_support.analyzeOne("takesShort(short value) \{\n"
+        + "\}\n"
+        + "main() -> int \{\n"
+        + "    int narrow = 7L;\n"
+        + "    short small = -7L;\n"
+        + "    takesShort(7L);\n"
+        + "    return 0;\n"
+        + "\}\n");
+    let found = analysis.bodyDiagnostics();
+    string[] expected = [
+        "Variable 'narrow' has type 'int', but its value has type 'long'. Write '7' instead of '7L', "
+            + "or declare 'narrow' as a 'long'.",
+        "Variable 'small' has type 'short', but its value has type 'long'. Write '-7' instead of '-7L', "
+            + "or declare 'small' as a 'long'.",
+        "Argument 1 of 'takesShort' has type 'long', but parameter 'value' has type 'short'. Write '7' "
+            + "instead of '7L'."];
+    for (let message in expected) {
+        bool reported = false;
+        for (let diagnostic in found) {
+            if (diagnostic.message() == message) {
+                reported = true;
+            }
+        }
+        try testing.assertTrue(reported, "expected the diagnostic '{message}'");
+    }
+    try testing.assertEqual(found.length, 3L);
 }
 
 // A 'byte[]' where 'bytes' is expected is made into 'bytes' with 'bytes.of', in the same shape as any
@@ -2183,4 +2264,289 @@ test "a place whose outer level of null is not null gets its fallback where no s
         + "two outer levels off with '((deep ?? null) ?? null)' before the fallback, as in '(((deep ?? null) "
         + "?? null) ?? \"\").length'.");
     try testing.assertEqual(reported.length, 6L);
+}
+
+// A branch whose test leaves the place it uses null says so, names the test, and points at the branch
+// where the use works, instead of saying the value may be null and advising a check of the same place.
+// A lambda body is read where the lambda runs, and a write before the read leaves the place nullable, so
+// neither says the branch proves the value null.
+test "a use in a branch that proves the value null names the test and the branch to use it in" {
+    let analysis = try sema_support.analyzeOne(
+        "class Item \{\n"
+        + "    protected int size;\n"
+        + "\n"
+        + "    protected constructor(this.size = 0);\n"
+        + "\n"
+        + "    protected grow() -> int \{ return this.size; \}\n"
+        + "\}\n"
+        + "identify(string? a) -> int \{\n"
+        + "    if (a == null) \{\n"
+        + "        return a.length as int;\n"
+        + "    \}\n"
+        + "    return 0;\n"
+        + "\}\n"
+        + "elsewhere(string? b) -> int \{\n"
+        + "    if (b != null) \{\n"
+        + "        return 0;\n"
+        + "    \} else \{\n"
+        + "        return b.length as int;\n"
+        + "    \}\n"
+        + "\}\n"
+        + "paired(string? c) -> int \{\n"
+        + "    if (c == null) \{\n"
+        + "        return c.length as int;\n"
+        + "    \} else \{\n"
+        + "        return 0;\n"
+        + "    \}\n"
+        + "\}\n"
+        + "captured(string? e) -> int \{\n"
+        + "    if (e == null) \{\n"
+        + "        (() -> int) read = () -> \{\n"
+        + "            return e.length as int;\n"
+        + "        \};\n"
+        + "        return read();\n"
+        + "    \}\n"
+        + "    return 0;\n"
+        + "\}\n"
+        + "afterWrite(string? f) -> int \{\n"
+        + "    if (f == null) \{\n"
+        + "        let size = f.length as int;\n"
+        + "        f = \"text\";\n"
+        + "        return size;\n"
+        + "    \}\n"
+        + "    return 0;\n"
+        + "\}\n"
+        + "count(Item? item) -> int \{\n"
+        + "    if (item == null) \{\n"
+        + "        return item.grow();\n"
+        + "    \}\n"
+        + "    return 0;\n"
+        + "\}\n"
+        + "first(int[]? rows) -> int \{\n"
+        + "    if (rows == null) \{\n"
+        + "        return rows[0];\n"
+        + "    \}\n"
+        + "    return 0;\n"
+        + "\}\n"
+        + "walk(int[]? items) \{\n"
+        + "    if (items == null) \{\n"
+        + "        for (let item in items) \{ \}\n"
+        + "    \}\n"
+        + "\}\n"
+        + "run((() -> int)? action) -> int \{\n"
+        + "    if (action == null) \{\n"
+        + "        return action();\n"
+        + "    \}\n"
+        + "    return 0;\n"
+        + "\}\n"
+        + "resize(Item? item) \{\n"
+        + "    if (item == null) \{\n"
+        + "        item.size = 1;\n"
+        + "    \}\n"
+        + "\}\n"
+        + "negatedThen(string? g) -> int \{\n"
+        + "    if (!(g != null)) \{\n"
+        + "        return g.length as int;\n"
+        + "    \}\n"
+        + "    return 0;\n"
+        + "\}\n"
+        + "negatedElse(string? h) -> int \{\n"
+        + "    if (!(h == null)) \{\n"
+        + "        return 0;\n"
+        + "    \} else \{\n"
+        + "        return h.length as int;\n"
+        + "    \}\n"
+        + "\}\n"
+        + "loopRead(int[]? rows) -> int \{\n"
+        + "    if (rows == null) \{\n"
+        + "        let n = 0;\n"
+        + "        while (n < 2) \{\n"
+        + "            let first = rows[0];\n"
+        + "            n = n + first;\n"
+        + "        \}\n"
+        + "    \}\n"
+        + "    return 0;\n"
+        + "\}\n"
+        + "loopWrite(int[]? rows) -> int \{\n"
+        + "    if (rows == null) \{\n"
+        + "        let n = 0;\n"
+        + "        while (n < 2) \{\n"
+        + "            let first = rows[0];\n"
+        + "            rows = [first];\n"
+        + "            n = n + 1;\n"
+        + "        \}\n"
+        + "    \}\n"
+        + "    return 0;\n"
+        + "\}\n"
+        + "loopMember(string? text) -> int \{\n"
+        + "    if (text == null) \{\n"
+        + "        let n = 0;\n"
+        + "        while (n < 2) \{\n"
+        + "            let size = text.length as int;\n"
+        + "            text = \"pad\";\n"
+        + "            n = n + size;\n"
+        + "        \}\n"
+        + "    \}\n"
+        + "    return 0;\n"
+        + "\}\n"
+        + "main() -> int \{\n"
+        + "    return 0;\n"
+        + "\}\n");
+    let reported = analysis.bodyDiagnostics();
+    string file = "/proj/src/main.ens";
+    string a = "Cannot read a member of 'string?' because 'a' is null here. This branch runs only when "
+        + "'a == null'. Read it in an 'else' branch, or after the 'if' once this branch has returned, "
+        + "where 'a' is not null.";
+    try sema_support.assertDiagnostic(reported, 0, file, a);
+    try sema_support.assertDiagnostic(reported, 1, file, "Cannot read a member of 'string?' because 'b' "
+        + "is null here. This branch runs only when 'b != null' is false. Read it in the 'if' branch, "
+        + "where 'b' is not null.");
+    try sema_support.assertDiagnostic(reported, 2, file, "Cannot read a member of 'string?' because 'c' "
+        + "is null here. This branch runs only when 'c == null'. Read it in the 'else' branch, where 'c' "
+        + "is not null.");
+    try sema_support.assertDiagnostic(reported, 3, file, "Cannot read a member of 'string?' because it may "
+        + "be null here. Check 'e' for null first ('if (e != null)').");
+    try sema_support.assertDiagnostic(reported, 4, file, "Cannot read a member of 'string?' because 'f' "
+        + "is null here. This branch runs only when 'f == null'. Read it in an 'else' branch, or after the "
+        + "'if' once this branch has returned, where 'f' is not null.");
+    try sema_support.assertDiagnostic(reported, 5, file, "Cannot call a member of 'Item?' because 'item' "
+        + "is null here. This branch runs only when 'item == null'. Call it in an 'else' branch, or after "
+        + "the 'if' once this branch has returned, where 'item' is not null.");
+    try sema_support.assertDiagnostic(reported, 6, file, "Cannot index 'int[]?' because 'rows' is null "
+        + "here. This branch runs only when 'rows == null'. Read it in an 'else' branch, or after the 'if' "
+        + "once this branch has returned, where 'rows' is not null.");
+    try sema_support.assertDiagnostic(reported, 7, file, "'for (... in ...)' cannot iterate 'int[]?' "
+        + "because 'items' is null here. This branch runs only when 'items == null'. Iterate it in an "
+        + "'else' branch, or after the 'if' once this branch has returned, where 'items' is not null.");
+    try sema_support.assertDiagnostic(reported, 8, file, "'action' has type '(() -> int)?', which is null "
+        + "here. This branch runs only when 'action == null'. Call it in an 'else' branch, or after the "
+        + "'if' once this branch has returned, where 'action' is not null.");
+    try sema_support.assertDiagnostic(reported, 9, file, "Cannot write a member of 'Item?' because 'item' "
+        + "is null here. This branch runs only when 'item == null'. Write it in an 'else' branch, or "
+        + "after the 'if' once this branch has returned, where 'item' is not null.");
+    try sema_support.assertDiagnostic(reported, 10, file, "Cannot read a member of 'string?' because 'g' "
+        + "is null here. This branch runs only when 'g != null' is false. Read it in an 'else' branch, or "
+        + "after the 'if' once this branch has returned, where 'g' is not null.");
+    try sema_support.assertDiagnostic(reported, 11, file, "Cannot read a member of 'string?' because 'h' "
+        + "is null here. This branch runs only when 'h == null'. Read it in the 'if' branch, where 'h' "
+        + "is not null.");
+    try sema_support.assertDiagnostic(reported, 12, file, "Cannot index 'int[]?' because 'rows' is "
+        + "null here. This branch runs only when 'rows == null'. Read it in an 'else' branch, or after "
+        + "the 'if' once this branch has returned, where 'rows' is not null.");
+    try sema_support.assertDiagnostic(reported, 13, file, "Cannot index 'int[]?' because it may be null "
+        + "here. Check 'rows' for null first ('if (rows != null)').");
+    try sema_support.assertDiagnostic(reported, 14, file, "Cannot read a member of 'string?' because it "
+        + "may be null here. Check 'text' for null first ('if (text != null)').");
+    try testing.assertEqual(reported.length, 15L);
+}
+
+test "a use the right of '&&' or '||', a '?:' value or a 'while' body proves null names the test" {
+    let analysis = try sema_support.analyzeOne(
+        "readAnd(string? b) -> int \{\n"
+        + "    if (b == null && b.length > 0) \{\n"
+        + "        return 1;\n"
+        + "    \}\n"
+        + "    return 0;\n"
+        + "\}\n"
+        + "readOr(string? b) -> int \{\n"
+        + "    if (b != null || b.length > 0) \{\n"
+        + "        return 1;\n"
+        + "    \}\n"
+        + "    return 0;\n"
+        + "\}\n"
+        + "readTernary(string? c) -> int \{\n"
+        + "    return c == null ? c.length as int : 0;\n"
+        + "\}\n"
+        + "readTernaryElse(string? c) -> int \{\n"
+        + "    return c != null ? 0 : c.length as int;\n"
+        + "\}\n"
+        + "readWhile(string? a) -> int \{\n"
+        + "    while (a == null) \{\n"
+        + "        return a.length as int;\n"
+        + "    \}\n"
+        + "    return 0;\n"
+        + "\}\n"
+        + "readNegated(string? d) -> int \{\n"
+        + "    if (!(d != null) && d.length > 0) \{\n"
+        + "        return 1;\n"
+        + "    \}\n"
+        + "    return 0;\n"
+        + "\}\n"
+        + "readWhileFixed(string? a) -> int \{\n"
+        + "    while (a == null) \{\n"
+        + "        if (a == null) \{\n"
+        + "            continue;\n"
+        + "        \}\n"
+        + "        return a.length as int;\n"
+        + "    \}\n"
+        + "    return 0;\n"
+        + "\}\n"
+        + "main() -> int \{\n"
+        + "    return 0;\n"
+        + "\}\n");
+    let reported = analysis.bodyDiagnostics();
+    string file = "/proj/src/main.ens";
+    try sema_support.assertDiagnostic(reported, 0, file, "Cannot read a member of 'string?' because 'b' is "
+        + "null here. The right side of '&&' runs only when 'b == null'. Write 'b != null' in place of "
+        + "'b == null', so 'b' is not null where the right side runs.");
+    try sema_support.assertDiagnostic(reported, 1, file, "Cannot read a member of 'string?' because 'b' is "
+        + "null here. The right side of '||' runs only when 'b != null' is false. Write 'b == null' in place "
+        + "of 'b != null', so 'b' is not null where the right side runs.");
+    try sema_support.assertDiagnostic(reported, 2, file, "Cannot read a member of 'string?' because 'c' is "
+        + "null here. This value runs only when 'c == null'. Read it in the other value of the '?:', where "
+        + "'c' is not null.");
+    try sema_support.assertDiagnostic(reported, 3, file, "Cannot read a member of 'string?' because 'c' is "
+        + "null here. This value runs only when 'c != null' is false. Read it in the other value of the "
+        + "'?:', where 'c' is not null.");
+    try sema_support.assertDiagnostic(reported, 4, file, "Cannot read a member of 'string?' because 'a' is "
+        + "null here. The body of this 'while' runs only when 'a == null'. Read it after an 'if' that leaves "
+        + "the iteration when 'a' is null, such as 'if (a == null) \{ continue; \}', where 'a' is not null.");
+    try sema_support.assertDiagnostic(reported, 5, file, "Cannot read a member of 'string?' because 'd' is "
+        + "null here. The right side of '&&' runs only when 'd != null' is false. Write 'd == null' in place "
+        + "of 'd != null', so 'd' is not null where the right side runs.");
+    try testing.assertEqual(reported.length, 6L);
+}
+
+test "a null test as one operand of an 'if' or '?:' names the test written the other way round" {
+    let analysis = try sema_support.analyzeOne(
+        "readAndFirst(string? a, int x) -> int \{\n"
+        + "    if (a == null && x > 0) \{\n"
+        + "        return a.length as int;\n"
+        + "    \}\n"
+        + "    return 0;\n"
+        + "\}\n"
+        + "readWhileFirst(string? a, int x) -> int \{\n"
+        + "    while (a == null && x > 0) \{\n"
+        + "        return a.length as int;\n"
+        + "    \}\n"
+        + "    return 0;\n"
+        + "\}\n"
+        + "readTernaryFirst(string? c, int x) -> int \{\n"
+        + "    return c == null && x > 0 ? c.length as int : 0;\n"
+        + "\}\n"
+        + "readOrElse(string? a, int x) -> int \{\n"
+        + "    if (a != null || x > 0) \{\n"
+        + "        return 0;\n"
+        + "    \} else \{\n"
+        + "        return a.length as int;\n"
+        + "    \}\n"
+        + "\}\n"
+        + "main() -> int \{\n"
+        + "    return 0;\n"
+        + "\}\n");
+    let reported = analysis.bodyDiagnostics();
+    string file = "/proj/src/main.ens";
+    try sema_support.assertDiagnostic(reported, 0, file, "Cannot read a member of 'string?' because 'a' is "
+        + "null here. This branch runs only when 'a == null'. Write 'a != null' in place of 'a == null' in "
+        + "the 'if' condition, so 'a' is not null where it runs.");
+    try sema_support.assertDiagnostic(reported, 1, file, "Cannot read a member of 'string?' because 'a' is "
+        + "null here. The body of this 'while' runs only when 'a == null'. Read it after an 'if' that leaves "
+        + "the iteration when 'a' is null, such as 'if (a == null) \{ continue; \}', where 'a' is not null.");
+    try sema_support.assertDiagnostic(reported, 2, file, "Cannot read a member of 'string?' because 'c' is "
+        + "null here. This value runs only when 'c == null'. Write 'c != null' in place of 'c == null' in "
+        + "the '?:' condition, so 'c' is not null where it runs.");
+    try sema_support.assertDiagnostic(reported, 3, file, "Cannot read a member of 'string?' because 'a' is "
+        + "null here. This branch runs only when 'a != null' is false. Write 'a == null' in place of "
+        + "'a != null' in the 'if' condition, so 'a' is not null where it runs.");
+    try testing.assertEqual(reported.length, 4L);
 }
