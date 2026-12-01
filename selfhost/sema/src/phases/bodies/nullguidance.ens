@@ -327,7 +327,8 @@ public oneLevelGuidance(BodyChecker checker, Expression value, Type type) -> str
 }
 
 // The null guidance for 'value' of type 'type' where a use takes it with 'levels' fewer '?'.
-public nullGuidance(BodyChecker checker, Expression value, Type type, long levels) -> string? {
+public nullGuidance(BodyChecker checker, Expression value, Type type, long levels,
+                    string? noFallback = null) -> string? {
     let branches = new List<Expression>();
     for (let branch in syntax.joinValues(value)) {
         if (checker.recordedType(branch) is OptionalType) {
@@ -337,7 +338,7 @@ public nullGuidance(BodyChecker checker, Expression value, Type type, long level
     if (branches.length() == 0 || !isJoin(syntax.unwrapParentheses(value))) {
         let operand = classifyOperand(checker, value, levels, "", false);
         operand.everyLevel = levels == wording.optionalLevels(type);
-        return operandsAdvice([operand]);
+        return operandsAdvice([operand], "", noFallback);
     }
     let operands = new List<NullableOperand>();
     for (let branch in branches) {
@@ -356,7 +357,13 @@ public nullGuidance(BodyChecker checker, Expression value, Type type, long level
             return joinAdvice(checker, value, levels, levels == wording.optionalLevels(type));
         }
     }
-    let advice = operandsAdvice(classified);
+    if (noFallback != null) {
+        if (levels == 1) {
+            return joinPlaceAdvice(checker, value, classified, noFallback);
+        }
+        return operandsAdvice(classified, "", noFallback);
+    }
+    let advice = operandsAdvice(classified, "", null, plainJoin(value, branches, classified));
     if (advice == null || advice.endsWith("'??'.") || advice.endsWith("once for each '?'.")) {
         return advice;
     }
@@ -366,6 +373,69 @@ public nullGuidance(BodyChecker checker, Expression value, Type type, long level
     }
     string lowered = clause.substring(0, 1).toLowerAscii() + clause.substring(1);
     return "{advice.substring(0, advice.length - 1)}, or {lowered}";
+}
+
+// The '?:' or the switch 'join' written with each of the optional reads in 'branches', classified as
+// 'operands', spelled plainly, as in '(true ? first.plain : second.plain)', or null where any of
+// them has no plain spelling to write.
+plainJoin(Expression join, List<Expression> branches, NullableOperand[] operands) -> string? {
+    let replaced = new List<GreenNode>();
+    let replacements = new List<string>();
+    for (long i = 0; i < branches.length(); i++) {
+        let held = operands[i].held();
+        if (held.length == 0) {
+            return null;
+        }
+        replaced.push(branches.get(i).green());
+        replacements.push(held);
+    }
+    return wording.spellingWithNodes(join.green(), replaced, replacements);
+}
+
+// The advice for a '?:' or a switch whose value a change has to land in. Each of its branches read
+// through '?.' is null whenever the value in front of its '?' is null, but a '?:' is no variable, a
+// field or an array element for the change to land in, so its value is stored in a local instead.
+joinPlaceAdvice(BodyChecker checker, Expression join, NullableOperand[] operands,
+                string noFallback) -> string {
+    string why = "";
+    if (allGuarded(operands)) {
+        why = "{guardedClauses(operands)}. ";
+    }
+    return "{why}{noFallback} {joinStore(checker, join)}";
+}
+
+// Whether every operand is a value read through '?.' or '?[', which 'guardedClauses' names.
+allGuarded(NullableOperand[] operands) -> bool {
+    for (let operand in operands) {
+        if (operand.form() != OperandForm.Guarded) {
+            return false;
+        }
+    }
+    return operands.length > 0;
+}
+
+// Whether the operands are read through '?.' or '?[' at one number of levels, with no proof a write
+// ended and no later assignment, so that one check per guard covers all of them.
+oneGuardedFix(NullableOperand[] operands) -> bool {
+    for (let operand in operands) {
+        if (operand.form() != OperandForm.Guarded || operand.levels != operands[0].levels
+                || operand.endedReason.length > 0 || operand.laterAssignment.length > 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The fix that stores the value of the '?:' or the switch 'join' in a local and checks it for null.
+joinStore(BodyChecker checker, Expression join) -> string {
+    string local = freeLocalName(checker, "", "value");
+    string stored = "Store the value of the {wording.joinName(join)} in a local first";
+    let unwrapped = syntax.unwrapParentheses(join);
+    string spelled = wording.oneLineSpelling(unwrapped);
+    if (unwrapped is TernaryExpressionNode || spelled.length <= wording.quotedCodeLimit()) {
+        stored = "{stored} ('let {local} = {spelled};')";
+    }
+    return "{stored} and check the local for null.";
 }
 
 // The advice for the '?:' or the switch 'join', one of whose values is a call that can return null,
@@ -714,9 +784,10 @@ joinText(NullJoin join) -> string {
 }
 
 // 'opening', which 'join' completes with what is wrong with 'value' of type 'type' in a use that takes
-// none of its '?', and the fix 'verb' names, as in 'read' or 'call'.
+// none of its '?', and the fix 'verb' names, as in 'read' or 'call'. 'noFallback' says why a '??'
+// fallback cannot replace the value, where one cannot.
 public maybeNullRefusal(BodyChecker checker, string opening, NullJoin join, Expression value, Type type,
-                        string verb) -> string {
+                        string verb, string? noFallback = null) -> string {
     long levels = wording.optionalLevels(type);
     if (levels == 1) {
         let proven = nullBranchRefusal(checker, opening, join, value, verb);
@@ -728,7 +799,7 @@ public maybeNullRefusal(BodyChecker checker, string opening, NullJoin join, Expr
     if (levels > 1) {
         why = "{opening}{joinText(join)} may be null at more than one level.";
     }
-    return withGuidance(checker, why, nullGuidance(checker, value, type, levels));
+    return withGuidance(checker, why, nullGuidance(checker, value, type, levels, noFallback));
 }
 
 // The refusal of the use 'verb' names of 'value' that the 'if' branch it is written in proves is null, or
@@ -1947,22 +2018,29 @@ valueConversion(BodyChecker checker, Type target, Type source, Expression? value
 }
 
 // The advice for the operands, said once when both take the same fix. Null when none has advice.
-operandsAdvice(NullableOperand[] operands, string operatorText = "") -> string? {
+// 'noFallback' says why a '??' fallback cannot replace the value, where one cannot, and 'plainJoin'
+// is the '?:' or switch the operands are the branches of, written with its optional reads spelled
+// plainly, where they are.
+operandsAdvice(NullableOperand[] operands, string operatorText = "", string? noFallback = null,
+               string? plainJoin = null) -> string? {
     if (operands.length == 2 && operands[0].form() == operands[1].form()
             && operands[0].levels == operands[1].levels && !samePlace(operands[0], operands[1])
             && sameOuterLevels(operands[0], operands[1]) && !operands[0].redeclares()
             && !operands[1].redeclares()
             && operands[0].laterAssignment.length == 0 && operands[1].laterAssignment.length == 0
             && operands[0].endedReason.length == 0 && operands[1].endedReason.length == 0) {
-        let paired = formAdvice(operands, operatorText);
+        let paired = formAdvice(operands, operatorText, noFallback, plainJoin);
         if (paired != null) {
             return paired;
         }
     }
+    if (operands.length > 2 && oneGuardedFix(operands)) {
+        return guardedAdvice(operands, operatorText, noFallback, plainJoin);
+    }
     string advice = "";
     string first = "";
     for (long i = 0; i < operands.length; i++) {
-        let one = formAdvice([operands[i]], operatorText);
+        let one = formAdvice([operands[i]], operatorText, noFallback, plainJoin);
         if (one != null && (i == 0 || (!samePlace(operands[0], operands[i]) && one != first))) {
             advice = "{advice} {one}";
         }
@@ -1977,8 +2055,11 @@ operandsAdvice(NullableOperand[] operands, string operatorText = "") -> string? 
 }
 
 // The advice for one operand, or for two of the same form, which then share each sentence. Two
-// operands are joined by 'operatorText'.
-formAdvice(NullableOperand[] operands, string operatorText) -> string? {
+// operands are joined by 'operatorText', or by 'plainJoin' where they are the branches of a '?:' or
+// a switch, written with its optional reads spelled plainly. 'noFallback' says why a '??' fallback
+// cannot replace the value, where one cannot.
+formAdvice(NullableOperand[] operands, string operatorText, string? noFallback = null,
+           string? plainJoin = null) -> string? {
     let first = operands[0];
     if (first.laterAssignment.length > 0) {
         string name = first.spelling;
@@ -2021,9 +2102,12 @@ formAdvice(NullableOperand[] operands, string operatorText) -> string? {
             return storedAdvice(operands);
         },
         Guarded -> {
-            return guardedAdvice(operands, operatorText);
+            return guardedAdvice(operands, operatorText, noFallback, plainJoin);
         },
         NoFix -> {
+            if (noFallback != null) {
+                return null;
+            }
             return fallbackAdvice(operands, false);
         },
         default -> {
@@ -2151,31 +2235,159 @@ storedAdvice(NullableOperand[] operands) -> string? {
 }
 
 // The advice for one or two values read through '?.' or '?[', which is null whenever the value in
-// front of the '?' is null. Two operands are joined by 'operatorText'.
-guardedAdvice(NullableOperand[] operands, string operatorText) -> string? {
+// front of the '?' is null. Two operands are joined by 'operatorText', or by 'plainJoin', the whole
+// '?:' or switch written with its optional reads spelled plainly, where they are its branches.
+// 'noFallback' says why a '??' fallback cannot replace the value, which leaves only the null check.
+guardedAdvice(NullableOperand[] operands, string operatorText, string? noFallback,
+              string? plainJoin = null) -> string? {
     let first = operands[0];
     let second = operands[operands.length - 1];
-    if (second.guard != first.guard && first.held().length > 0 && second.held().length > 0) {
-        return "'{first.spelling}' is null whenever '{first.guard}' is null, and '{second.spelling}' "
-            + "whenever '{second.guard}' is null. Check both for null first ('if ({first.guard} != null "
-            + "&& {second.guard} != null)') and write '{first.held()} {operatorText} {second.held()}', or "
-            + "supply fallbacks with '??'.";
+    long held = 0;
+    for (let operand in operands) {
+        if (operand.held().length > 0) {
+            held++;
+        }
     }
-    if (second.guard != first.guard || (first.held().length == 0) != (second.held().length == 0)) {
+    if (held > 0 && held < operands.length) {
         return null;
     }
-    string reads = "'{first.spelling}' is";
+    if (!sharedGuard(operands)) {
+        if (held == 0) {
+            return null;
+        }
+        return distinctGuardAdvice(operands, operatorText, noFallback, plainJoin);
+    }
     string plain = "'{first.held()}'";
     if (operands.length == 2) {
-        reads = "'{first.spelling}' and '{second.spelling}' are";
         plain = "'{first.held()}' and '{second.held()}'";
     }
-    string refusal = "{reads} null whenever '{first.guard}' is null.";
-    if (first.held().length == 0) {
-        return "{refusal} Supply a fallback with '??'.";
+    if (plainJoin != null) {
+        plain = "'{plainJoin}'";
+        if (sameHeld(operands)) {
+            plain = "'{first.held()}'";
+        }
     }
-    return "{refusal} Check '{first.guard}' for null first ('if ({first.guard} != null)') and write "
-        + "{plain}, or supply a fallback with '??'.";
+    string refusal = "{guardedClauses(operands)}.";
+    if (first.held().length == 0) {
+        if (noFallback == null) {
+            return "{refusal} Supply a fallback with '??'.";
+        }
+        return null;
+    }
+    string check = "Check '{first.guard}' for null first ('if ({first.guard} != null)') and write {plain}";
+    if (noFallback == null) {
+        return "{refusal} {check}, or supply a fallback with '??'.";
+    }
+    return "{refusal} {noFallback} {check}.";
+}
+
+// The advice for operands read through '?.' or '?[' whose guards differ, which one check of every
+// guard covers, and one write of the '?:' or switch they are the branches of, or of the two operands.
+distinctGuardAdvice(NullableOperand[] operands, string operatorText, string? noFallback,
+                    string? plainJoin) -> string? {
+    if (plainJoin == null && operands.length > 2) {
+        return null;
+    }
+    string[] guards = distinctGuards(operands);
+    string subject = "both";
+    if (guards.length > 2) {
+        let quoted = new List<string>();
+        for (let guard in guards) {
+            quoted.push("'{guard}'");
+        }
+        subject = diagnostics.andJoined(quoted.toArray());
+    }
+    string condition = "";
+    for (let guard in guards) {
+        if (condition.length > 0) {
+            condition = condition + " && ";
+        }
+        condition = "{condition}{guard} != null";
+    }
+    string written = "'{operands[0].held()} {operatorText} {operands[operands.length - 1].held()}'";
+    if (plainJoin != null) {
+        written = "'{plainJoin}'";
+    }
+    string refusal = "{guardedClauses(operands)}.";
+    string check = "Check {subject} for null first ('if ({condition})') and write {written}";
+    if (noFallback == null) {
+        return "{refusal} {check}, or supply fallbacks with '??'.";
+    }
+    return "{refusal} {noFallback} {check}.";
+}
+
+// The guards the operands read through, each named once, in the order they first appear.
+distinctGuards(NullableOperand[] operands) -> string[] {
+    let guards = new List<string>();
+    for (let operand in operands) {
+        guards.push(operand.guard);
+    }
+    return distinctStrings(guards);
+}
+
+// The texts of 'values', each once, in the order they first appear.
+distinctStrings(List<string> values) -> string[] {
+    let distinct = new List<string>();
+    for (let value in values) {
+        bool named = false;
+        for (let name in distinct) {
+            if (name == value) {
+                named = true;
+            }
+        }
+        if (!named) {
+            distinct.push(value);
+        }
+    }
+    return distinct.toArray();
+}
+
+// Whether every operand reads through the same value in front of its '?'.
+sharedGuard(NullableOperand[] operands) -> bool {
+    for (let operand in operands) {
+        if (operand.guard != operands[0].guard) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Whether every operand reads the same place, so that one spelling of it stands for all of them.
+sameHeld(NullableOperand[] operands) -> bool {
+    for (let operand in operands) {
+        if (operand.held() != operands[0].held()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// How a refusal names the operands read through '?.' and the value in front of each '?': "'a?.x' and
+// 'a?.y' are null whenever 'a' is null" where they share one, and "'a?.x' is null whenever 'a' is
+// null, and 'b?.y' whenever 'b' is null" otherwise.
+guardedClauses(NullableOperand[] operands) -> string {
+    if (sharedGuard(operands)) {
+        let spellings = new List<string>();
+        for (let operand in operands) {
+            spellings.push("'{operand.spelling}'");
+        }
+        string[] names = distinctStrings(spellings);
+        string verb = names.length == 1 ? "is" : "are";
+        return "{diagnostics.andJoined(names)} {verb} null whenever "
+            + "'{operands[0].guard}' is null";
+    }
+    string text = "";
+    for (long i = 0; i < operands.length; i++) {
+        string clause = "'{operands[i].spelling}' whenever '{operands[i].guard}' is null";
+        if (i == 0) {
+            clause = "'{operands[i].spelling}' is null whenever '{operands[i].guard}' is null";
+        }
+        if (i > 0) {
+            text = i == operands.length - 1 ? "{text}, and " : "{text}, ";
+        }
+        text = "{text}{clause}";
+    }
+    return text;
 }
 
 // The advice for one or two operands that read a field or an element, for a check named 'check'.
