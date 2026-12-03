@@ -71,6 +71,7 @@ struct Manifest {
     std::string version;
     bool hasEnsVersion = false;
     std::string ensVersion;
+    std::string subsystem;
     std::vector<ManifestDependency> dependencies;
     std::vector<ManifestNative> natives;
     std::vector<ManifestMember> members;

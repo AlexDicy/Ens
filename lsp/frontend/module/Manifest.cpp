@@ -160,6 +160,12 @@ private:
                            "'ens \"1.2\";'.");
             return;
         }
+        if (atWord(u"subsystem")) {
+            parseValueItem(manifest.subsystem,
+                           "Expected the subsystem as a string, for example "
+                           "'subsystem \"windows\";'.");
+            return;
+        }
         if (atWord(u"dependency")) {
             parseDependency(manifest);
             return;

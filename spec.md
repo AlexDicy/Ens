@@ -936,6 +936,11 @@ Within one platform the base names must be in the same order, because they are l
 Only a package whose sources are the user's own may list one: the program, a workspace member or an overridden package.
 A fetched package or the standard library embeds only files inside its own folder, because those are the files it was published with.
 
+`subsystem "windows";` links a Windows program so that it starts with no console window, as a program started from Explorer or a scheduled task does.
+`subsystem "console";` is the default, and a package with no `subsystem` line is a console program.
+Only the package being built reads it, so a dependency's line does not change the program, and other platforms ignore it.
+A windowed program that a terminal starts has no standard output, and `print` writes nothing to a console the program opens later.
+
 ---
 
 The toolchain is one command, `ens`, with a subcommand for each thing it does.
@@ -1427,6 +1432,7 @@ describe(string?? value) -> string {
 
 Every operator that looks through one nullable level rejects a value that has two, and the error names which level to unwrap first: `?.`, `?[`, `.`, `[`, `for (... in ...)`, `switch`, `is`, `as?`, and interpolation.
 `?.` and `?[` are not an exception to that rule and not a way to make one: they flatten the level they would add, so reading a member that is already nullable produces a value at that member's own level and a chain keeps working, while a receiver that is already doubly nullable is still rejected.
+A value declared at two levels whose every level narrowing proved present is not doubly nullable where it is read: `?.` reads the member of the type narrowing proved and answers one level of null, so `t?.length ?? 0` compiles on a `string??` that holds a string.
 A `weak` field stays single-level by rule, `weak T?` over a class and nothing deeper.
 
 ---
@@ -1911,6 +1917,8 @@ let zs = [1, 2, 3];                // first-wins -> int[]
 let g = [[1, 2], [3, 4]];          // nested literal -> int[][]
 let h = [[1], []];                 // empty inner adopts first inner's type
 ```
+
+A list literal written where a `FrozenList<T>` is declared builds the frozen list from the array its elements make, which becomes its store, so nothing is copied and no `frozen()` call is written: `FrozenList<string> names = ["in", "out", "err"];` gives the same value as `["in", "out", "err"].frozen()`.
 
 `...xs` among the elements puts every element of the array `xs` there, in order, so `[...head, middle, ...tail]` builds one array from two and a value between them.
 Each spread counts as elements of its array's element type for the rules above, so `long[] wide = [...ints, 3L];` converts every element of an `int[]`, and every element is read in the order written before the array is made.

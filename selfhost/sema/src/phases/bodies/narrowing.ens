@@ -28,6 +28,8 @@ import VariableDeclarationNode from @ens.frontend.syntax.generated.nodes;
 import ExpressionStatementNode from @ens.frontend.syntax.generated.nodes;
 import GreenNode from @ens.frontend.syntax.green;
 import IfStatementNode from @ens.frontend.syntax.generated.nodes;
+import ElseClauseNode from @ens.frontend.syntax.generated.nodes;
+import LambdaExpressionNode from @ens.frontend.syntax.generated.nodes;
 import TernaryExpressionNode from @ens.frontend.syntax.generated.nodes;
 import Statement from @ens.frontend.syntax.generated.nodes;
 import SyntaxKind from @ens.frontend.syntax.generated.kind;
@@ -363,15 +365,341 @@ factsAfterWrites(BranchChanges ran, Expression right) -> Map<NarrowingPath, Narr
 // Whether 'condition', where it evaluates to 'conditionHolds', holds only where the place 'path' is null,
 // because it is a null check of that place or a '&&' or '||' whose right operand ends in one.
 endsInNullCheck(BodyChecker checker, Expression condition, bool conditionHolds, NarrowingPath path) -> bool {
+    return nullComparison(checker, condition, conditionHolds, path) != null;
+}
+
+// A comparison with 'null' that a condition ends in, where the place 'path' is null, and whether that
+// comparison itself is true wherever the condition is.
+final class NullComparison {
+    protected Expression node;
+    protected bool testHolds;
+    protected bool whole;
+
+    protected constructor(this.node, this.testHolds, this.whole);
+}
+
+// The comparison with 'null' in 'condition' that holds only where the place 'path' is null, where
+// 'condition' evaluates to 'conditionHolds', or null where none does.
+nullComparison(BodyChecker checker, Expression condition, bool conditionHolds, NarrowingPath path)
+        -> NullComparison? {
     Expression core = syntax.unwrapParentheses(condition);
     if (core is PrefixExpressionNode && core.operator().kind() == SyntaxKind.Exclamation) {
-        return endsInNullCheck(checker, core.operand(), !conditionHolds, path);
+        return nullComparison(checker, core.operand(), !conditionHolds, path);
     }
     if (core is BinaryExpressionNode && runsRight(core.operator().kind(), conditionHolds)) {
-        return endsInNullCheck(checker, core.right(), conditionHolds, path);
+        return nullComparison(checker, core.right(), conditionHolds, path);
     }
     let check = detectNullCheck(checker, core);
-    return check != null && check.narrowsWhenTrue != conditionHolds && check.path == path;
+    if (check == null || check.narrowsWhenTrue == conditionHolds || check.path != path) {
+        return null;
+    }
+    return new NullComparison(core, conditionHolds, true);
+}
+
+// The comparison with 'null' that proves the place 'path' is null wherever 'condition' evaluates to
+// 'conditionHolds', found in any operand of the '&&' or '||' that proves it, or null where none does.
+nullProofIn(BodyChecker checker, Expression condition, bool conditionHolds, NarrowingPath path)
+        -> NullComparison? {
+    return nullProofWithin(checker, condition, conditionHolds, path, true);
+}
+
+nullProofWithin(BodyChecker checker, Expression condition, bool conditionHolds, NarrowingPath path,
+                bool whole) -> NullComparison? {
+    Expression core = syntax.unwrapParentheses(condition);
+    if (core is PrefixExpressionNode && core.operator().kind() == SyntaxKind.Exclamation) {
+        return nullProofWithin(checker, core.operand(), !conditionHolds, path, whole);
+    }
+    if (core is BinaryExpressionNode && runsRight(core.operator().kind(), conditionHolds)) {
+        let right = nullProofWithin(checker, core.right(), conditionHolds, path, false);
+        if (right != null) {
+            return right;
+        }
+        return nullProofWithin(checker, core.left(), conditionHolds, path, false);
+    }
+    let found = nullComparison(checker, core, conditionHolds, path);
+    if (found == null) {
+        return null;
+    }
+    return new NullComparison(found.node, found.testHolds, whole);
+}
+
+// Where a read that a test proves null is: the branch of an 'if', the right side of a '&&' or
+// '||', a value of a '?:', or the body of a 'while'.
+public enum NullSite {
+    IfBranch,
+    RightOfAnd,
+    RightOfOr,
+    TernaryValue,
+    LoopBody,
+}
+
+// The place a read is in, where it runs only where the place it reads is null: the comparison with
+// 'null' that proves it as written and written the other way round, whether that comparison is true
+// there, whether the read is in the 'true' side of its test, and whether the other side is written.
+public final class NullBranch {
+    protected NullSite kind;
+    protected string provenBy;
+    protected string flippedBy;
+    protected bool comparisonHolds;
+    protected bool trueSide;
+    protected bool otherWritten;
+    protected bool whole;
+
+    protected constructor(this.kind, this.provenBy, this.flippedBy, this.comparisonHolds,
+            this.trueSide, this.otherWritten, this.whole);
+
+    public site() -> NullSite {
+        return this.kind;
+    }
+
+    public proof() -> string {
+        return this.provenBy;
+    }
+
+    public flipped() -> string {
+        return this.flippedBy;
+    }
+
+    public proofHolds() -> bool {
+        return this.comparisonHolds;
+    }
+
+    // The test that holds exactly where the place is null, as written or the other way round.
+    public nullTest() -> string {
+        if (this.comparisonHolds) {
+            return this.provenBy;
+        }
+        return this.flippedBy;
+    }
+
+    public inTrueBranch() -> bool {
+        return this.trueSide;
+    }
+
+    public otherBranchWritten() -> bool {
+        return this.otherWritten;
+    }
+
+    // Whether the test is the whole condition, not one operand of a '&&' or '||'.
+    public isWhole() -> bool {
+        return this.whole;
+    }
+}
+
+// The place 'value' is read in, where that place runs only where the place 'value' reads is null,
+// or null where no 'if', '?:', '&&', '||' or 'while' that encloses the read proves that, or a
+// write comes before the read. A lambda body is read where the lambda runs, not where it is
+// written, so no place outside it proves anything of what it reads.
+public nullBranchOf(BodyChecker checker, Expression value) -> NullBranch? {
+    let path = buildNarrowingPath(checker, value);
+    if (path == null) {
+        return null;
+    }
+    SyntaxNode? node = value.parent();
+    while (node != null) {
+        if (node is LambdaExpressionNode) {
+            return null;
+        }
+        let found = nullBranchAt(checker, node, value, path);
+        if (found != null) {
+            return found;
+        }
+        node = node.parent();
+    }
+    return null;
+}
+
+// The place 'node' holds 'value' in, where 'node' proves that 'value' is null, or null where it
+// does not.
+nullBranchAt(BodyChecker checker, SyntaxNode node, Expression value, NarrowingPath path)
+        -> NullBranch? {
+    if (node is IfStatementNode) {
+        return nullBranchIn(checker, node, value, path);
+    }
+    if (node is WhileStatementNode) {
+        return nullLoopIn(checker, node, value, path);
+    }
+    if (node is TernaryExpressionNode) {
+        return nullTernaryIn(checker, node, value, path);
+    }
+    if (node is BinaryExpressionNode) {
+        return nullOperandIn(checker, node, value, path);
+    }
+    return null;
+}
+
+// The right side of the '&&' or '||' 'node' that holds 'value', where it runs only where 'path' is
+// null, or null where 'value' is on the left, no test proves that, or a write comes before the read.
+nullOperandIn(BodyChecker checker, BinaryExpressionNode node, Expression value, NarrowingPath path)
+        -> NullBranch? {
+    SyntaxKind operator = node.operator().kind();
+    if (operator != SyntaxKind.AmpersandAmpersand && operator != SyntaxKind.PipePipe) {
+        return null;
+    }
+    if (!within(value.span(), node.right().span())) {
+        return null;
+    }
+    bool runsWhenLeftHolds = operator == SyntaxKind.AmpersandAmpersand;
+    let comparison = nullProofIn(checker, node.left(), runsWhenLeftHolds, path);
+    if (comparison == null) {
+        return null;
+    }
+    SyntaxNode right = node.right();
+    long at = value.span().start;
+    if (writesNameBefore(checker, node.left(), at, path)
+            || writesNameBefore(checker, right, at, path)
+            || writesNameInLoopAround(checker, value, right, path)) {
+        return null;
+    }
+    NullSite site = NullSite.RightOfOr;
+    if (runsWhenLeftHolds) {
+        site = NullSite.RightOfAnd;
+    }
+    return new NullBranch(site, wording.oneLineSpelling(comparison.node),
+        flippedTest(comparison.node), comparison.testHolds, true, false, comparison.whole);
+}
+
+// The value of the '?:' 'node' that holds 'value', where it runs only where 'path' is null, or null
+// where 'value' is in neither value, no test proves that, or a write comes before the read.
+nullTernaryIn(BodyChecker checker, TernaryExpressionNode node, Expression value, NarrowingPath path)
+        -> NullBranch? {
+    bool inThen = within(value.span(), node.thenValue().span());
+    bool inElse = within(value.span(), node.elseValue().span());
+    if (inThen == inElse) {
+        return null;
+    }
+    let comparison = nullProofIn(checker, node.condition(), inThen, path);
+    if (comparison == null) {
+        return null;
+    }
+    SyntaxNode branch = node.elseValue();
+    if (inThen) {
+        branch = node.thenValue();
+    }
+    long at = value.span().start;
+    if (writesNameBefore(checker, node.condition(), at, path)
+            || writesNameBefore(checker, branch, at, path)
+            || writesNameInLoopAround(checker, value, branch, path)) {
+        return null;
+    }
+    return new NullBranch(NullSite.TernaryValue, wording.oneLineSpelling(comparison.node),
+        flippedTest(comparison.node), comparison.testHolds, inThen, true, comparison.whole);
+}
+
+// The body of the 'while' 'node' that holds 'value', where it runs only where 'path' is null, or
+// null where no test of the condition proves that, or a write comes before the read in the loop.
+nullLoopIn(BodyChecker checker, WhileStatementNode node, Expression value, NarrowingPath path)
+        -> NullBranch? {
+    if (!within(value.span(), node.body().span())) {
+        return null;
+    }
+    let comparison = nullProofIn(checker, node.condition(), true, path);
+    if (comparison == null) {
+        return null;
+    }
+    long at = value.span().start;
+    if (writesNameBefore(checker, node.condition(), at, path)
+            || writesNameBefore(checker, node.body(), at, path)
+            || writesNameInLoopAround(checker, value, node.body(), path)) {
+        return null;
+    }
+    return new NullBranch(NullSite.LoopBody, wording.oneLineSpelling(comparison.node),
+        flippedTest(comparison.node), comparison.testHolds, true, true, comparison.whole);
+}
+
+// The comparison 'comparison' with its test written the other way round, as 'b != null'.
+flippedTest(Expression comparison) -> string {
+    if (!(comparison is BinaryExpressionNode)) {
+        panic("Internal: a null comparison is not a binary expression");
+    }
+    string operator = "==";
+    if (comparison.operator().kind() == SyntaxKind.EqualsEquals) {
+        operator = "!=";
+    }
+    Expression left = syntax.unwrapParentheses(comparison.left());
+    Expression place = left;
+    if (wording.isNullLiteral(left)) {
+        place = syntax.unwrapParentheses(comparison.right());
+    }
+    return "{wording.oneLineSpelling(place)} {operator} null";
+}
+
+// The branch of 'statement' that holds 'value', where it runs only where 'path' is null, or null where
+// the read is in neither branch, no test proves that, or the branch writes the place before the read.
+nullBranchIn(BodyChecker checker, IfStatementNode statement, Expression value, NarrowingPath path)
+        -> NullBranch? {
+    let elseClause = statement.elseClause();
+    bool inThen = within(value.span(), statement.thenBranch().span());
+    bool inElse = elseClause != null && within(value.span(), elseClause.span());
+    if (inThen == inElse) {
+        return null;
+    }
+    let comparison = nullProofIn(checker, statement.condition(), inThen, path);
+    if (comparison == null) {
+        return null;
+    }
+    SyntaxNode branch = statement.thenBranch();
+    bool otherWritten = elseClause != null;
+    if (!inThen) {
+        if (elseClause == null) {
+            return null;
+        }
+        otherWritten = true;
+        switch (elseClause.body()) {
+            is BlockNode block -> { branch = block; },
+            is IfStatementNode chained -> { branch = chained; },
+            default -> { return null; },
+        }
+    }
+    if (writesNameBefore(checker, statement.condition(), value.span().start, path)
+            || writesNameBefore(checker, branch, value.span().start, path)
+            || writesNameInLoopAround(checker, value, branch, path)) {
+        return null;
+    }
+    return new NullBranch(NullSite.IfBranch, wording.oneLineSpelling(comparison.node),
+        flippedTest(comparison.node), comparison.testHolds, inThen, otherWritten,
+        comparison.whole);
+}
+
+// Whether a part of 'node' that comes before the offset 'at' writes a local or a parameter named for
+// the root of 'path'.
+writesNameBefore(BodyChecker checker, SyntaxNode node, long at, NarrowingPath path) -> bool {
+    let root = path.root();
+    if (root == null || node.span().start >= at) {
+        return false;
+    }
+    if (node.span().end() <= at) {
+        return writeNamesOf(checker, node).contains(root.name());
+    }
+    for (let child in node.childNodes()) {
+        if (writesNameBefore(checker, child, at, path)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Whether a loop that holds 'value' and lies within 'branch' writes the place 'path' names, so a pass
+// round it reads the place again after the write, when the branch's test no longer proves it null.
+writesNameInLoopAround(BodyChecker checker, Expression value, SyntaxNode branch, NarrowingPath path)
+        -> bool {
+    let root = path.root();
+    if (root == null) {
+        return false;
+    }
+    SyntaxNode? node = value.parent();
+    while (node != null && within(node.span(), branch.span())) {
+        if (isLoopStatement(node) && writeNamesOf(checker, node).contains(root.name())) {
+            return true;
+        }
+        node = node.parent();
+    }
+    return false;
+}
+
+// Whether 'node' is a 'while', 'for' or 'for (... in ...)' loop.
+isLoopStatement(SyntaxNode node) -> bool {
+    return node is WhileStatementNode || node is ForStatementNode || node is ForEachStatementNode;
 }
 
 public applyFacts(BodyChecker checker, List<NarrowingFact> facts) {
@@ -1341,6 +1669,17 @@ public safeAccessOperandType(BodyChecker checker, Expression operand, Type analy
         retypeOperand(checker, operand, kept);
     }
     return kept;
+}
+
+// Whether 'operand', whose type here is 'analyzed', is declared nullable at more than one level and every
+// one of those levels is present here, so the value cannot be null. '?.' and '?[' then read the type
+// narrowing proved, and the one level of null they add is the only one left.
+public presentAtEveryLevel(BodyChecker checker, Expression operand, Type analyzed) -> bool {
+    let declared = declaredSlotType(checker, operand);
+    if (declared == null || !(declared is OptionalType) || wording.optionalLevels(declared) < 2) {
+        return false;
+    }
+    return !(analyzed is OptionalType) && !(analyzed is NullType);
 }
 
 retypeOperand(BodyChecker checker, Expression operand, Type type) {
