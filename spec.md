@@ -2102,7 +2102,7 @@ read(HANDLE h, byte[] buf) -> uint {
 - A `string` or `string?` field is passed to C as the pointer to its bytes, valid only for the call, and a `string?` that is null is passed as NULL.
 - C may read the text during the call, but it must not keep the pointer.
 - `Name.byteSize`, read as a `uint`, is the size C gives the external struct `Name`, with its fields at the offsets C gives them, and it is a constant that cannot be assigned.
-- A parameter of an `external` function may be an `external struct`, which crosses as the address of the struct: C reads the fields during the call, and the pointer must not outlive it.
+- A parameter of an `external` function may be an `external struct`, which crosses as the address of a copy of the struct made for the call: C reads the copy during the call, a write C makes to it does not change the caller's value, and the pointer must not outlive the call.
 - A parameter of an `external struct` type may be nullable, as in `Stamp? stamp`, and it passes NULL when the argument is absent.
 - An `out` parameter may be an `external struct`, and C writes the fields back, so the caller reads what C set.
 - An `out` struct may not hold a `string` or `string?` field, because C would write a pointer the caller cannot own, and the compiler names the field.
