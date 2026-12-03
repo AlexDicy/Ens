@@ -2097,11 +2097,17 @@ read(HANDLE h, byte[] buf) -> uint {
 - A non-nullable `external` function type is not checked against what C returns, so a function C may answer with `null` has to be received as the nullable form, `(external (int) -> void)?`, and checked with `!= null` before a call.
 - A struct or class may declare a field of an `external` function type, as in `external (int) -> void callback;`, and reading the field gives the function value, which is called as any other.
 - A struct declared `external struct` has the layout C gives a struct with the same fields, and it is built with the same literals and defaults as any struct, as in `Pair pair = {a: 1};`.
-- A field of an `external struct` is a number, a `bool`, an external type, an external function type, or another `external struct` held by value, and an external type or function type field may be nullable.
-- A `string`, a class, an ordinary struct, an array or a function value cannot be a field of an `external struct` yet, and the compiler names the field that has one.
+- A field of an `external struct` is a number, a `bool`, a `string` or `string?`, an external type, an external function type, or another `external struct` held by value, and an external type, a `string?` or a function type field may be nullable.
+- A class, an ordinary struct, an array or a function value cannot be a field of an `external struct`, and the compiler names the field that has one.
+- A `string` or `string?` field is passed to C as the pointer to its bytes, valid only for the call, and a `string?` that is null is passed as NULL.
+- C may read the text during the call, but it must not keep the pointer.
+- `Name.byteSize`, read as a `uint`, is the size C gives the external struct `Name`, with its fields at the offsets C gives them, and it is a constant that cannot be assigned.
 - A parameter of an `external` function may be an `external struct`, which crosses as the address of the struct: C reads the fields during the call, and the pointer must not outlive it.
+- A parameter of an `external struct` type may be nullable, as in `Stamp? stamp`, and it passes NULL when the argument is absent.
 - An `out` parameter may be an `external struct`, and C writes the fields back, so the caller reads what C set.
-- A struct cannot be passed to C as a nullable value, and an `external` function cannot return one by value yet, so the result is declared as an `out` parameter instead.
+- An `out` struct may not hold a `string` or `string?` field, because C would write a pointer the caller cannot own, and the compiler names the field.
+- Read the text through a field of an external type, and copy it with `fromCString()` after the call.
+- An `external` function cannot return a struct by value yet, so the result is declared as an `out` parameter instead.
 - What a C library hands the function it calls through such a parameter crosses as one machine value, so that function's parameters and its result are a primitive such as `long`, or an external type, and an external handle that may be null is one pointer: a `string`, an array or an object would reach the function as the pointer C holds, which is not the value Ens reads.
 
 Memory is managed automatically through Automatic Reference Counting (ARC).
