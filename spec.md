@@ -2095,6 +2095,7 @@ read(HANDLE h, byte[] buf) -> uint {
 - Calling a value of an `external` function type calls the C function pointer, with the arguments as C takes them.
 - A value of an `external` function type may be passed to a C function, and a C function may return one, including a nullable one, which is `null` when C returns no function.
 - A non-nullable `external` function type is not checked against what C returns, so a function C may answer with `null` has to be received as the nullable form, `(external (int) -> void)?`, and checked with `!= null` before a call.
+- A struct or class may declare a field of an `external` function type, as in `external (int) -> void callback;`, and reading the field gives the function value, which is called as any other.
 - What a C library hands the function it calls through such a parameter crosses as one machine value, so that function's parameters and its result are a primitive such as `long`, or an external type, and an external handle that may be null is one pointer: a `string`, an array or an object would reach the function as the pointer C holds, which is not the value Ens reads.
 
 Memory is managed automatically through Automatic Reference Counting (ARC).
