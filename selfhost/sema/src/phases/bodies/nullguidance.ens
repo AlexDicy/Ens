@@ -114,6 +114,9 @@ public final class NullableOperand {
     protected bool calls;
     protected bool everyLevel = true;
     protected bool writes = false;
+    // Whether the value is a field or element an expression lambda reads when it runs, so a null
+    // check made outside the lambda does not hold, and whose fix is a local copied before the lambda.
+    protected bool lambdaCopy = false;
     // Whether a null check on a value written the same way comes before this one in its callable.
     protected bool checkedEarlier = false;
     // Whether a fallback written after the value needs it in parentheses.
@@ -340,18 +343,7 @@ public nullGuidance(BodyChecker checker, Expression value, Type type, long level
         operand.everyLevel = levels == wording.optionalLevels(type);
         return operandsAdvice([operand], "", noFallback);
     }
-    let operands = new List<NullableOperand>();
-    for (let branch in branches) {
-        long own = wording.optionalLevels(checker.recordedType(branch));
-        long used = own;
-        if (levels < own) {
-            used = levels;
-        }
-        let operand = classifyOperand(checker, branch, used, "", false);
-        operand.everyLevel = used == own;
-        operands.push(operand);
-    }
-    NullableOperand[] classified = operands.toArray();
+    NullableOperand[] classified = joinBranchOperands(checker, branches, levels);
     for (let operand in classified) {
         if (operand.wholeCall) {
             return joinAdvice(checker, value, levels, levels == wording.optionalLevels(type));
@@ -939,12 +931,15 @@ public classifyOperand(BodyChecker checker, Expression operand, long levels, str
     }
     let call = storedCall(checker, operand);
     let read = accessStep(syntax.unwrapParentheses(operand));
+    bool lambdaCopy = step != null && levels == 1 && !writesBack
+        && spelling == wording.oneLineSpelling(step) && lambdaWithoutStatements(checker)
+        && (read == null || !read.safe());
     if (levels == 0) {
         form = OperandForm.Present;
         held = wording.oneLineSpelling(operand);
-    } else if (!checker.frame().statementsAllowed()) {
+    } else if (!checker.frame().statementsAllowed() && !lambdaCopy) {
         form = OperandForm.NoFix;
-    } else if (narrowing.buildNarrowingPath(checker, operand) != null) {
+    } else if (!lambdaCopy && narrowing.buildNarrowingPath(checker, operand) != null) {
         form = OperandForm.Stable;
         held = wording.simpleSpelling(operand) ?? spelling;
     } else if (read != null && read.safe() && !writesBack) {
@@ -963,7 +958,7 @@ public classifyOperand(BodyChecker checker, Expression operand, long levels, str
         Expression source = syntax.unwrapParentheses(operand);
         string base = "value";
         if (step != null) {
-            form = OperandForm.Copied;
+            form = lambdaCopy ? OperandForm.NoFix : OperandForm.Copied;
             source = step;
         } else if (call != null) {
             form = OperandForm.Stored;
@@ -1040,6 +1035,7 @@ public classifyOperand(BodyChecker checker, Expression operand, long levels, str
         callee, writeBack, stores, guard, syntax.unwrapParentheses(operand) is CallExpressionNode,
         containsCall(operand.green()));
     classified.writes = writesBack;
+    classified.lambdaCopy = lambdaCopy;
     classified.fallbackParenthesized = wording.bindsLooserThanFallback(operand);
     if (levels > 0 && (form == OperandForm.Stable || form == OperandForm.NoFix)) {
         noteOuterLevels(checker, operand, classified);
@@ -2108,6 +2104,12 @@ formAdvice(NullableOperand[] operands, string operatorText, string? noFallback =
             if (noFallback != null) {
                 return null;
             }
+            if (first.lambdaCopy && operands.length == 1) {
+                return lambdaCopyAdvice(first);
+            }
+            if (first.lambdaCopy && operands.length == 2 && operands[1].lambdaCopy) {
+                return lambdaPairAdvice(first, operands[1]);
+            }
             return fallbackAdvice(operands, false);
         },
         default -> {
@@ -2169,6 +2171,163 @@ fallbackAdvice(NullableOperand[] operands, bool any) -> string? {
         return "Supply {fallbacks} with '??' {times}.";
     }
     return "Supply {fallbacks} with '??' {times}, once for each '?'.";
+}
+
+// Whether a read inside an expression lambda can be fixed by a local copied before the lambda: the
+// lambda body has no statement, and the lambda is written in a callable body, not a field, a
+// parameter default, or a loop condition or update, where a copy made before the loop would go
+// stale.
+lambdaWithoutStatements(BodyChecker checker) -> bool {
+    let frame = checker.frame();
+    return frame.innermostLambda() != null && !frame.statementsAllowed()
+        && frame.fieldDefaultName() == null && frame.parameterDefaultName() == null
+        && !frame.inLoopCondition() && !frame.inLoopUpdate();
+}
+
+// The refusal of a read of a member of 'object', of type 'type', inside an expression lambda that
+// reads a field or element when it runs, or null where the read has another cause.
+public lambdaReadRefusal(BodyChecker checker, Expression object, Type type, string use) -> string? {
+    if (use != "read" || wording.optionalLevels(type) != 1) {
+        return null;
+    }
+    let operand = classifyOperand(checker, object, 1, lambdaReadPrefix(checker, object), false);
+    if (!operand.lambdaCopy) {
+        return null;
+    }
+    return "Cannot read a member of '{operand.spelling}' inside this lambda, because "
+        + "{lambdaReason(operand)}, so it may be null by then. {lambdaFix(operand)}";
+}
+
+// The prefix for the copy of a field or element read inside an expression lambda. When the lambda
+// reads two places whose copies would share a name, as 'a.mutable' and 'b.mutable' do, the first
+// place it reads is named 'left' and the second 'right', as in 'leftMutable' and 'rightMutable'.
+lambdaReadPrefix(BodyChecker checker, Expression object) -> string {
+    let lambda = checker.frame().innermostLambda();
+    if (lambda == null) {
+        return "";
+    }
+    string base = placeBase(object);
+    let places = new List<string>();
+    collectLambdaPlaces(lambda, base, places);
+    string spelled = wording.oneLineSpelling(syntax.unwrapParentheses(object));
+    if (places.length() < 2) {
+        return "";
+    }
+    for (long i = 0; i < places.length(); i++) {
+        if (places.get(i) == spelled) {
+            return branchPrefix(i);
+        }
+    }
+    return "";
+}
+
+// The local name a copy of 'place' takes before any prefix: the member it reads, or 'value' for an
+// element.
+placeBase(Expression place) -> string {
+    let access = accessStep(syntax.unwrapParentheses(place));
+    if (access == null) {
+        return "value";
+    }
+    return access.member() ?? "value";
+}
+
+// Adds to 'places' the spelling of each field or element under 'node' whose copy would be named
+// 'base', in the order they are written, once per spelling.
+collectLambdaPlaces(SyntaxNode node, string base, List<string> places) {
+    if (node is Expression) {
+        let core = syntax.unwrapParentheses(node);
+        if (accessStep(core) != null && placeBase(core) == base) {
+            string spelled = wording.oneLineSpelling(core);
+            if (!places.contains(spelled)) {
+                places.push(spelled);
+            }
+        }
+    }
+    for (let child in node.childNodes()) {
+        collectLambdaPlaces(child, base, places);
+    }
+}
+
+// The advice for a field or element read inside an expression lambda, where a statement can go
+// before the lambda only.
+lambdaCopyAdvice(NullableOperand operand) -> string {
+    return "{typenames.capitalizedAscii(lambdaReason(operand))}. {lambdaFix(operand)}";
+}
+
+// Why the lambda being checked may read a value that is null, for a field or element it reads.
+lambdaReason(NullableOperand operand) -> string {
+    let words = operand.words;
+    if (words == null) {
+        return "the lambda reads '{operand.spelling}' when it runs";
+    }
+    return "the lambda reads '{operand.spelling}' when it runs, and {words.place} is {words.kind} "
+        + "that can {words.change}";
+}
+
+// The advice for two field or element reads inside an expression lambda, each copied into its own
+// local before the lambda.
+lambdaPairAdvice(NullableOperand first, NullableOperand second) -> string {
+    return "The lambda reads '{first.spelling}' and '{second.spelling}' when it runs, and both can "
+        + "change. "
+        + "Copy each into a local before the lambda, as in '{first.declaration()}' and "
+        + "'{second.declaration()}', check each for null, and read the locals in the lambda.";
+}
+
+// The copy to make before the lambda, its check, and the read inside the lambda.
+lambdaFix(NullableOperand operand) -> string {
+    string local = operand.local();
+    return "Copy it into a local before the lambda, as in '{operand.declaration()}', check "
+        + "'{local}' for null, and read '{local}' in the lambda.";
+}
+
+// The operands of the branches of a '?:' or switch, each read with 'levels' of null or fewer. Where
+// two branches would copy a value to the same local, each is named by its branch instead.
+joinBranchOperands(BodyChecker checker, List<Expression> branches, long levels)
+        -> NullableOperand[] {
+    let plain = branchOperands(checker, branches, levels, false);
+    for (long i = 0; i < plain.length; i++) {
+        for (long j = i + 1; j < plain.length; j++) {
+            if (sharesName(plain[i], plain[j]) && !samePlace(plain[i], plain[j])) {
+                return branchOperands(checker, branches, levels, true);
+            }
+        }
+    }
+    return plain;
+}
+
+// The operands of 'branches', classified as 'joinBranchOperands' names them, with the branch's
+// position in each name where 'positional' is set.
+branchOperands(BodyChecker checker, List<Expression> branches, long levels, bool positional)
+        -> NullableOperand[] {
+    let operands = new List<NullableOperand>();
+    long position = 0;
+    for (let branch in branches) {
+        long own = wording.optionalLevels(checker.recordedType(branch));
+        long used = own;
+        if (levels < own) {
+            used = levels;
+        }
+        string prefix = "";
+        if (positional) {
+            prefix = branchPrefix(position);
+        }
+        let operand = classifyOperand(checker, branch, used, prefix, false);
+        operand.everyLevel = used == own;
+        operands.push(operand);
+        position++;
+    }
+    return operands.toArray();
+}
+
+// The name a branch at 'position' gives its copy, as in 'leftMutable' for the first of two.
+branchPrefix(long position) -> string {
+    if (position == 0) {
+        return "left";
+    }
+    if (position == 1) {
+        return "right";
+    }
+    return "branch{position + 1}";
 }
 
 // Whether the value is a '?:' or a switch expression.

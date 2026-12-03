@@ -938,9 +938,10 @@ test "an initializer gets no local to copy or store into" {
     try testing.assertEqual(reported.length, 2L);
 }
 
-// A lambda written as a single expression has no statement to put a fix in, so the refusal offers
-// only the '??' fallback there. A lambda with a block body gets the fix as any callable body does.
-test "a lambda written as a single expression gets only the '??' fallback" {
+// A lambda written as a single expression has no statement to put a fix in, so a field it reads is
+// fixed by a copy made before the lambda, and a parameter it reads by a fallback. A lambda with a
+// block body gets the fix as any callable body does.
+test "a lambda written as a single expression copies a field before the lambda" {
     let analysis = try sema_support.analyzeOne("class Tally \{\n"
         + "    protected int? count = 1;\n"
         + "\n"
@@ -960,11 +961,151 @@ test "a lambda written as a single expression gets only the '??' fallback" {
     string refused = "'+' needs numbers on both sides, but 't.count' has type 'int?'.";
     string file = "/proj/src/main.ens";
     try sema_support.assertDiagnostic(reported, 0, file, "'+' needs numbers on both sides, but 't.count' "
-        + "has type 'int?'. Supply a fallback for 't.count' with '??'.");
+        + "has type 'int?'. The lambda reads 't.count' when it runs, and 't.count' is a field that can "
+        + "change. Copy it into a local before the lambda, as in 'let count = t.count;', check 'count' "
+        + "for null, and read 'count' in the lambda.");
     try sema_support.assertDiagnostic(reported, 1, file, "'+' needs numbers on both sides, but 'p' has "
         + "type 'int?'. Supply a fallback for 'p' with '??'.");
     try sema_support.assertDiagnostic(reported, 2, file, "{refused} {unstableFieldAdvice("count")}");
     try testing.assertEqual(reported.length, 3L);
+}
+
+// A member read in a lambda written as one expression, where the field it reads changes when the
+// lambda runs, is refused as a read inside the lambda, with the copy to make before it.
+test "a member read in a single-expression lambda names the copy before the lambda" {
+    let analysis = try sema_support.analyzeOne("class Holder \{\n"
+        + "    protected string? label = \"text\";\n"
+        + "\n"
+        + "    protected constructor();\n"
+        + "\}\n"
+        + "inspect(Holder h) \{\n"
+        + "    if (h.label != null) \{\n"
+        + "        () -> long size = () -> h.label.length;\n"
+        + "    \}\n"
+        + "\}\n"
+        + "main() -> int \{\n"
+        + "    return 0;\n"
+        + "\}\n");
+    let reported = analysis.bodyDiagnostics();
+    try sema_support.assertDiagnostic(reported, 0, "/proj/src/main.ens",
+        "Cannot read a member of 'h.label' inside this lambda, because the lambda reads 'h.label' when "
+        + "it runs, and 'h.label' is a field that can change, so it may be null by then. Copy it into a "
+        + "local before the lambda, as in 'let label = h.label;', check 'label' for null, and read "
+        + "'label' in the lambda.");
+    try testing.assertEqual(reported.length, 1L);
+}
+
+// Two reads of the same member name in one lambda name their copies apart, so the copies do not
+// declare the same local.
+test "a lambda reading the same member of two objects names each copy apart" {
+    let analysis = try sema_support.analyzeOne("class Holder \{\n"
+        + "    protected string? label = \"text\";\n"
+        + "\n"
+        + "    protected constructor();\n"
+        + "\}\n"
+        + "guards(Holder a, Holder b) \{\n"
+        + "    if (a.label != null && b.label != null) \{\n"
+        + "        () -> long size = () -> a.label.length + b.label.length;\n"
+        + "    \}\n"
+        + "\}\n"
+        + "main() -> int \{\n"
+        + "    return 0;\n"
+        + "\}\n");
+    let reported = analysis.bodyDiagnostics();
+    try sema_support.assertDiagnostic(reported, 0, "/proj/src/main.ens",
+        "Cannot read a member of 'a.label' inside this lambda, because the lambda reads 'a.label' when "
+        + "it runs, and 'a.label' is a field that can change, so it may be null by then. Copy it into a "
+        + "local before the lambda, as in 'let leftLabel = a.label;', check 'leftLabel' for null, and read "
+        + "'leftLabel' in the lambda.");
+    try sema_support.assertDiagnostic(reported, 1, "/proj/src/main.ens",
+        "Cannot read a member of 'b.label' inside this lambda, because the lambda reads 'b.label' when "
+        + "it runs, and 'b.label' is a field that can change, so it may be null by then. Copy it into a "
+        + "local before the lambda, as in 'let rightLabel = b.label;', check 'rightLabel' for null, and read "
+        + "'rightLabel' in the lambda.");
+    try testing.assertEqual(reported.length, 2L);
+}
+
+// A lambda in a loop condition runs again on each pass, so a copy made before the loop would go
+// stale: the refusal offers only the '??' fallback.
+test "a lambda in a while condition gets only the '??' fallback" {
+    let analysis = try sema_support.analyzeOne("class Holder \{\n"
+        + "    protected string? label = \"text\";\n"
+        + "\n"
+        + "    protected constructor();\n"
+        + "\}\n"
+        + "check(() -> bool test) -> bool \{\n"
+        + "    return test();\n"
+        + "\}\n"
+        + "inspect(Holder h) \{\n"
+        + "    if (h.label != null) \{\n"
+        + "        while (check(() -> h.label.length > 0)) \{\n"
+        + "            h.label = null;\n"
+        + "        \}\n"
+        + "    \}\n"
+        + "\}\n"
+        + "main() -> int \{\n"
+        + "    return 0;\n"
+        + "\}\n");
+    let reported = analysis.bodyDiagnostics();
+    try sema_support.assertDiagnostic(reported, 0, "/proj/src/main.ens",
+        "Cannot read a member of 'string?' because it may be null here. Supply a fallback for "
+        + "'h.label' with '??'.");
+    try testing.assertEqual(reported.length, 1L);
+}
+
+// The same for a lambda in the condition of a 'for' loop.
+test "a lambda in a for condition gets only the '??' fallback" {
+    let analysis = try sema_support.analyzeOne("class Holder \{\n"
+        + "    protected string? label = \"text\";\n"
+        + "\n"
+        + "    protected constructor();\n"
+        + "\}\n"
+        + "check(() -> bool test) -> bool \{\n"
+        + "    return test();\n"
+        + "\}\n"
+        + "inspect(Holder h) \{\n"
+        + "    if (h.label != null) \{\n"
+        + "        for (long i = 0; check(() -> h.label.length > 0); i++) \{\n"
+        + "            h.label = null;\n"
+        + "        \}\n"
+        + "    \}\n"
+        + "\}\n"
+        + "main() -> int \{\n"
+        + "    return 0;\n"
+        + "\}\n");
+    let reported = analysis.bodyDiagnostics();
+    try sema_support.assertDiagnostic(reported, 0, "/proj/src/main.ens",
+        "Cannot read a member of 'string?' because it may be null here. Supply a fallback for "
+        + "'h.label' with '??'.");
+    try testing.assertEqual(reported.length, 1L);
+}
+
+// A lambda in the update of a 'for' loop runs after each pass, so it too gets only the '??'
+// fallback.
+test "a lambda in a for update gets only the '??' fallback" {
+    let analysis = try sema_support.analyzeOne("class Holder \{\n"
+        + "    protected string? label = \"text\";\n"
+        + "\n"
+        + "    protected constructor();\n"
+        + "\}\n"
+        + "measure(() -> long size) -> long \{\n"
+        + "    return size();\n"
+        + "\}\n"
+        + "inspect(Holder h) \{\n"
+        + "    if (h.label != null) \{\n"
+        + "        for (long i = 0; i < 3; i = measure(() -> h.label.length)) \{\n"
+        + "            h.label = null;\n"
+        + "        \}\n"
+        + "    \}\n"
+        + "\}\n"
+        + "main() -> int \{\n"
+        + "    return 0;\n"
+        + "\}\n");
+    let reported = analysis.bodyDiagnostics();
+    try sema_support.assertDiagnostic(reported, 0, "/proj/src/main.ens",
+        "Cannot read a member of 'string?' because it may be null here. Supply a fallback for "
+        + "'h.label' with '??'.");
+    try testing.assertEqual(reported.length, 1L);
 }
 
 // An element whose index makes a call is written back through a stored index, so the write lands in
