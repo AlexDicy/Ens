@@ -2096,6 +2096,12 @@ read(HANDLE h, byte[] buf) -> uint {
 - A value of an `external` function type may be passed to a C function, and a C function may return one, including a nullable one, which is `null` when C returns no function.
 - A non-nullable `external` function type is not checked against what C returns, so a function C may answer with `null` has to be received as the nullable form, `(external (int) -> void)?`, and checked with `!= null` before a call.
 - A struct or class may declare a field of an `external` function type, as in `external (int) -> void callback;`, and reading the field gives the function value, which is called as any other.
+- A struct declared `external struct` has the layout C gives a struct with the same fields, and it is built with the same literals and defaults as any struct, as in `Pair pair = {a: 1};`.
+- A field of an `external struct` is a number, a `bool`, an external type, an external function type, or another `external struct` held by value, and an external type or function type field may be nullable.
+- A `string`, a class, an ordinary struct, an array or a function value cannot be a field of an `external struct` yet, and the compiler names the field that has one.
+- A parameter of an `external` function may be an `external struct`, which crosses as the address of the struct: C reads the fields during the call, and the pointer must not outlive it.
+- An `out` parameter may be an `external struct`, and C writes the fields back, so the caller reads what C set.
+- A struct cannot be passed to C as a nullable value, and an `external` function cannot return one by value yet, so the result is declared as an `out` parameter instead.
 - What a C library hands the function it calls through such a parameter crosses as one machine value, so that function's parameters and its result are a primitive such as `long`, or an external type, and an external handle that may be null is one pointer: a `string`, an array or an object would reach the function as the pointer C holds, which is not the value Ens reads.
 
 Memory is managed automatically through Automatic Reference Counting (ARC).
