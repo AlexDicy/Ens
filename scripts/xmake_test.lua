@@ -827,7 +827,12 @@ task("test")
         -- directory, so the archive only lands where this run looks for it from inside the project.
         local function buildNativeArchive()
             local project = os.projectdir()
-            os.execv("xmake", {"build", "-P", project, "ens-llvm"}, {curdir = project})
+            local argv = {"build", "-P", project}
+            if option.get("yes") or not io.stdin:isatty() then
+                table.insert(argv, "-y")
+            end
+            table.insert(argv, "ens-llvm")
+            os.execv("xmake", argv, {curdir = project})
             if not os.isfile(native_archive) then
                 os.raise("Could not locate the native archive at " .. native_archive)
             end
@@ -1421,12 +1426,12 @@ task("test")
             if not readobj then
                 return {name = name, ok = false, short = "no llvm-readobj in the LLVM package"}
             end
-            -- the linker names itself in '.comment' by version alone, whatever build of LLVM
-            -- this ens carries, so the output is the same bytes from every host
-            local llvm_version = readobj:match("[/\\]llvm[/\\](%d+%.%d+%.%d+)[/\\]")
-            if not llvm_version then
-                return {name = name, ok = false, short = "the LLVM package folder '" .. readobj
-                    .. "' names no version"}
+            -- the linker is lld from the libllvm package, which ens links, so the banner names that
+            -- version; the output is the same bytes from every host
+            local libllvm_root = os.dirs(path.join(global.directory(), "packages", "l", "libllvm", "*", "*"))[1]
+            local llvm_version = libllvm_root and path.filename(path.directory(libllvm_root))
+            if not llvm_version or not llvm_version:match("^%d+%.%d+%.%d+$") then
+                return {name = name, ok = false, short = "the libllvm package names no version"}
             end
             local banner = "Linker: LLD " .. llvm_version
             local failures = {}

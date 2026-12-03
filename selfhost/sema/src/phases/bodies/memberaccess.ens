@@ -9,6 +9,8 @@ import SuperExpressionNode from @ens.frontend.syntax.generated.nodes;
 import SafeMemberExpressionNode from @ens.frontend.syntax.generated.nodes;
 import SubscriptExpressionNode from @ens.frontend.syntax.generated.nodes;
 import SafeSubscriptExpressionNode from @ens.frontend.syntax.generated.nodes;
+import TernaryExpressionNode from @ens.frontend.syntax.generated.nodes;
+import SwitchExpressionNode from @ens.frontend.syntax.generated.nodes;
 import Span from @ens.frontend.support.source;
 import ModuleContext from context;
 import FunctionEntry from context;
@@ -17,6 +19,7 @@ import model.convert;
 import phases.members;
 import phases.bodies.operators;
 import phases.bodies.nullguidance;
+import phases.bodies.mutation;
 import phases.bodies.wording;
 import phases.bodies.voidcalls;
 import phases.bodies.narrowing;
@@ -196,7 +199,8 @@ public analyzeSubscript(BodyChecker checker, SubscriptExpressionNode node) -> Ty
     }
     if (objectType is OptionalType && convert.coreOf(objectType) is ArrayType) {
         checker.reporter().report(nullguidance.maybeNullRefusal(checker, "Cannot index "
-            + "{checker.names().quoted(objectType)} because it", node.object(), objectType), node.span());
+            + checker.names().quoted(objectType), nullguidance.NullJoin.Because, node.object(),
+            objectType, "read"), node.span());
         return checker.store().errorType();
     }
     if (objectType is ArrayType) {
@@ -230,31 +234,26 @@ public analyzeSafeSubscript(BodyChecker checker, SafeSubscriptExpressionNode nod
     if (objectType is ErrorType) {
         return checker.store().errorType();
     }
-    objectType = narrowing.safeReadOperandType(checker, node.object(), objectType);
-    if (!(objectType is OptionalType)) {
-        if (!(objectType is ArrayType)) {
-            checker.reporter().report(notArrayRefusal(checker, node.object(), objectType), node.span());
+    Type inner = objectType;
+    if (!narrowing.presentAtEveryLevel(checker, node.object(), objectType)) {
+        objectType = narrowing.safeReadOperandType(checker, node.object(), objectType);
+        if (!(objectType is OptionalType)) {
+            if (!(objectType is ArrayType)) {
+                checker.reporter().report(notArrayRefusal(checker, node.object(), objectType),
+                    node.span());
+                return checker.store().errorType();
+            }
+            refusePresentSubscript(checker, node, objectType);
             return checker.store().errorType();
         }
-        let spelled = wording.shortSpelling(node.object());
-        if (spelled == null) {
-            checker.reporter().report("The value before '?[' has type {checker.names().quoted(objectType)}, "
-                + "which can never be null, so it needs no '?['. Write '[' instead.", node.span());
-        } else {
-            checker.reporter().report("'{spelled}' has type {checker.names().quoted(objectType)}, which can "
-                + "never be null, so it needs no '?['. Write "
-                + "'{receiverSpelling(node.object(), spelled)}[{wording.oneLineSpelling(node.index())}]'.",
-                node.span());
+        inner = objectType.inner();
+        if (inner is OptionalType) {
+            checker.reporter().report(nullguidance.withGuidance(checker, "'?[' checks for one level of "
+                + "null, but the value on its left has type {checker.names().quoted(objectType)}, which can "
+                + "be null at more than one level.", nullguidance.nullGuidance(checker, node.object(),
+                objectType, wording.optionalLevels(objectType) - 1)), node.span());
+            return checker.store().errorType();
         }
-        return checker.store().errorType();
-    }
-    Type inner = objectType.inner();
-    if (inner is OptionalType) {
-        checker.reporter().report(nullguidance.withGuidance(checker, "'?[' checks for one level of null, but "
-            + "the value on its left has type {checker.names().quoted(objectType)}, which can be null at "
-            + "more than one level.", nullguidance.nullGuidance(checker, node.object(), objectType,
-            wording.optionalLevels(objectType) - 1)), node.span());
-        return checker.store().errorType();
     }
     if (inner is ArrayType) {
         checkIndexIsInteger(checker, indexType, node.index());
@@ -638,6 +637,92 @@ public checkConstructorAccess(BodyChecker checker, Type ownerType, Method chosen
     }
 }
 
+// The refusal of a 'mutating' method called on the struct that a '?.' read of a name gives, as in
+// 'holder?.plain.bump()'. The call changes a copy, so the fix writes the read without '?.'. Null where
+// the receiver has another form, where a branch proves the read null, or where the read is too long
+// to name.
+copiedCallRefusal(BodyChecker checker, Expression object, Type objectType, Type core, string name,
+                  MemberPosition position) -> string? {
+    if (position != MemberPosition.Covered || wording.optionalLevels(objectType) != 1) {
+        return null;
+    }
+    if (!isMutatingCall(checker, core, name)) {
+        return null;
+    }
+    if (!(object is SafeMemberExpressionNode)) {
+        return null;
+    }
+    let guard = object.object();
+    if (!(guard is IdentifierExpressionNode)) {
+        return null;
+    }
+    let spelledRead = wording.shortSpelling(object);
+    if (spelledRead == null || narrowing.nullBranchOf(checker, object) != null) {
+        return null;
+    }
+    string guardName = guard.name().text();
+    string member = object.member().text();
+    return "Cannot call '{name}' on '{spelledRead}': a '?.' gives a copy, so changes to it would be "
+        + "lost. Check '{guardName}' for null first ('if ({guardName} != null)') and write "
+        + "'{guardName}.{member}'.";
+}
+
+// Whether a call of 'name' on 'core' is a call of a 'mutating' method of a struct value.
+isMutatingCall(BodyChecker checker, Type core, string name) -> bool {
+    switch (lookupMember(checker, core, name)) {
+        is MethodMember found -> {
+            return namesMutatingStructMethod(core, found.candidates);
+        },
+        default -> {
+            return false;
+        },
+    }
+}
+
+// The read of an optional value as its message names it: '?:' for a join, 'switch' for a switch,
+// and '?.' otherwise.
+readForm(Expression object) -> string {
+    switch (syntax.unwrapParentheses(object)) {
+        is TernaryExpressionNode ignored -> {
+            return "'?:'";
+        },
+        is SwitchExpressionNode ignored -> {
+            return "switch";
+        },
+        default -> {
+            return "'?.'";
+        },
+    }
+}
+
+// Why a change to the struct value read through 'form' is lost, or null where a '??' fallback can
+// hold it. 'form' is the read as written: '?.', '?:' or a switch. A class or an array changes through
+// the reference it carries, which a fallback supplies as well as any other value, so it keeps it.
+fallbackRefusal(BodyChecker checker, Type core, string name, MemberPosition position, string form)
+        -> string? {
+    if (!mutation.changesWithItsValue(core)) {
+        return null;
+    }
+    if (position == MemberPosition.Write) {
+        return "A {form} gives a copy, so a write to it would be lost.";
+    }
+    if (position != MemberPosition.Covered) {
+        return null;
+    }
+    switch (lookupMember(checker, core, name)) {
+        is MethodMember found -> {
+            if (!namesMutatingStructMethod(core, found.candidates)) {
+                return null;
+            }
+            return "'{name}' is 'mutating', which marks a method that changes the struct it is called "
+                + "on. A {form} gives a copy, so changes to it would be lost.";
+        },
+        default -> {
+            return null;
+        },
+    }
+}
+
 // A covered access reports no method here. A call is covered because it takes the method
 // this resolves to from the side table this sets. 'writtenMember' names the member a write sets
 // on the field this reads, as 'left' in 'this.pair.left = ...'.
@@ -700,8 +785,15 @@ public analyzeMemberValue(BodyChecker checker, MemberExpressionNode node,
                 node.span());
             return checker.store().errorType();
         }
+        Type unwrappedCore = memberReceiverCore(checker, unwrapped, name);
+        let copied = copiedCallRefusal(checker, object, objectType, unwrappedCore, name, position);
+        if (copied != null) {
+            checker.reporter().report(copied, node.span());
+            return checker.store().errorType();
+        }
         checker.reporter().report(nullguidance.maybeNullRefusal(checker, "Cannot {use} a member of "
-            + "{checker.names().quoted(objectType)} because it", object, objectType), node.span());
+            + checker.names().quoted(objectType), nullguidance.NullJoin.Because, object, objectType, use,
+            fallbackRefusal(checker, unwrappedCore, name, position, readForm(object))), node.span());
         return checker.store().errorType();
     }
     Type core = memberReceiverCore(checker, objectType, name);
@@ -1058,27 +1150,21 @@ public analyzeSafeMemberValue(BodyChecker checker, SafeMemberExpressionNode node
         checker.reporter().report(noValue, node.span());
         return checker.store().errorType();
     }
-    objectType = narrowing.safeAccessOperandType(checker, node.object(), objectType);
-    if (!(objectType is OptionalType)) {
-        let spelled = wording.shortSpelling(node.object());
-        if (spelled == null) {
-            checker.reporter().report("The value before '?.' has type {checker.names().quoted(objectType)}, "
-                + "which can never be null, so it needs no '?.'. Write '.' instead.", node.span());
-        } else {
-            checker.reporter().report("'{spelled}' has type {checker.names().quoted(objectType)}, which can "
-                + "never be null, so it needs no '?.'. Write "
-                + "'{receiverSpelling(node.object(), spelled)}.{node.member().text()}'.",
-                node.span());
+    Type inner = objectType;
+    if (!narrowing.presentAtEveryLevel(checker, node.object(), objectType)) {
+        objectType = narrowing.safeAccessOperandType(checker, node.object(), objectType);
+        if (!(objectType is OptionalType)) {
+            refusePresentMember(checker, node, objectType);
+            return checker.store().errorType();
         }
-        return checker.store().errorType();
-    }
-    Type inner = objectType.inner();
-    if (inner is OptionalType) {
-        checker.reporter().report(nullguidance.withGuidance(checker, "'?.' checks for one level of null, but "
-            + "the value on its left has type {checker.names().quoted(objectType)}, which can be null at "
-            + "more than one level.", nullguidance.nullGuidance(checker, node.object(), objectType,
-            wording.optionalLevels(objectType) - 1)), node.span());
-        return checker.store().errorType();
+        inner = objectType.inner();
+        if (inner is OptionalType) {
+            checker.reporter().report(nullguidance.withGuidance(checker, "'?.' checks for one level of "
+                + "null, but the value on its left has type {checker.names().quoted(objectType)}, which can "
+                + "be null at more than one level.", nullguidance.nullGuidance(checker, node.object(),
+                objectType, wording.optionalLevels(objectType) - 1)), node.span());
+            return checker.store().errorType();
+        }
     }
     string name = node.member().text();
     Type core = memberReceiverCore(checker, inner, name);
@@ -1139,6 +1225,40 @@ public analyzeSafeMemberValue(BodyChecker checker, SafeMemberExpressionNode node
             return checker.store().errorType();
         },
     }
+}
+
+// The refusal of '?.' on 'node', whose type is 'type' and can never be null.
+refusePresentMember(BodyChecker checker, SafeMemberExpressionNode node, Type type) {
+    let spelled = wording.shortSpelling(node.object());
+    if (spelled == null) {
+        checker.reporter().report("The value before '?.' has type {checker.names().quoted(type)}, "
+            + "which can never be null, so it needs no '?.'. Write '.' instead.", node.span());
+        return;
+    }
+    string receiver = receiverSpelling(node.object(), spelled);
+    string written = "{receiver}.{node.member().text()}";
+    switch (lookupMember(checker, type, node.member().text())) {
+        is MethodMember found -> {
+            written = methodCallText(written, found.candidates);
+        },
+        default -> {}
+    }
+    checker.reporter().report("'{spelled}' has type {checker.names().quoted(type)}, which can "
+        + "never be null, so it needs no '?.'. Write '{written}'.", node.span());
+}
+
+// The refusal of '?[' on 'node', whose type is 'type' and can never be null.
+refusePresentSubscript(BodyChecker checker, SafeSubscriptExpressionNode node, Type type) {
+    let spelled = wording.shortSpelling(node.object());
+    if (spelled == null) {
+        checker.reporter().report("The value before '?[' has type {checker.names().quoted(type)}, "
+            + "which can never be null, so it needs no '?['. Write '[' instead.", node.span());
+        return;
+    }
+    checker.reporter().report("'{spelled}' has type {checker.names().quoted(type)}, which can "
+        + "never be null, so it needs no '?['. Write "
+        + "'{receiverSpelling(node.object(), spelled)}[{wording.oneLineSpelling(node.index())}]'.",
+        node.span());
 }
 
 // The member 'node' names of the enum 'enumType', which 'object' names: the constant it is, or
