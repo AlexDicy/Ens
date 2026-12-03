@@ -2091,7 +2091,10 @@ read(HANDLE h, byte[] buf) -> uint {
 - Its parameters and its result each cross as one machine value: a primitive, an external type, or a nullable external type, and the result may also be `void`.
 - An `external` function type cannot declare `throws`, and it is always shared, so writing `shared` with it is an error.
 - A lambda written for an `external` function type captures nothing, because C calls it with no place to keep a value from outside it.
-- Creating a function value of an `external` function type, calling one, and passing one to or receiving one from a C function are not supported yet, and the compiler refuses each use.
+- A top-level function or a lambda that captures nothing becomes a value of an `external` function type where it is written, and that value is a C function pointer.
+- Calling a value of an `external` function type calls the C function pointer, with the arguments as C takes them.
+- A value of an `external` function type may be passed to a C function, and a C function may return one, including a nullable one, which is `null` when C returns no function.
+- A non-nullable `external` function type is not checked against what C returns, so a function C may answer with `null` has to be received as the nullable form, `(external (int) -> void)?`, and checked with `!= null` before a call.
 - What a C library hands the function it calls through such a parameter crosses as one machine value, so that function's parameters and its result are a primitive such as `long`, or an external type, and an external handle that may be null is one pointer: a `string`, an array or an object would reach the function as the pointer C holds, which is not the value Ens reads.
 
 Memory is managed automatically through Automatic Reference Counting (ARC).
