@@ -2091,7 +2091,7 @@ read(HANDLE h, byte[] buf) -> uint {
 - Its parameters and its result each cross as one machine value: a primitive, an external type, or a nullable external type, and the result may also be `void`.
 - An `external` function type cannot declare `throws`, and it is always shared, so writing `shared` with it is an error.
 - A lambda written for an `external` function type captures nothing, because C calls it with no place to keep a value from outside it.
-- A top-level function or a lambda that captures nothing becomes a value of an `external` function type where it is written, and that value is a C function pointer.
+- A top-level function, written as `function` or as `module.function` for a function of another module, or a lambda that captures nothing, becomes a value of an `external` function type where it is written, and that value is a C function pointer.
 - Calling a value of an `external` function type calls the C function pointer, with the arguments as C takes them.
 - A value of an `external` function type may be passed to a C function, and a C function may return one, including a nullable one, which is `null` when C returns no function.
 - A non-nullable `external` function type is not checked against what C returns, so a function C may answer with `null` has to be received as the nullable form, `(external (int) -> void)?`, and checked with `!= null` before a call.
