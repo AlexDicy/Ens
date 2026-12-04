@@ -4,6 +4,8 @@
 import FunctionDeclarationNode from @ens.frontend.syntax.generated.nodes;
 import MemberListNode from @ens.frontend.syntax.generated.nodes;
 import FieldDeclarationNode from @ens.frontend.syntax.generated.nodes;
+import FixedArrayTypeNode from @ens.frontend.syntax.generated.nodes;
+import OptionalTypeNode from @ens.frontend.syntax.generated.nodes;
 import SyntaxKind from @ens.frontend.syntax.generated.kind;
 import SyntaxToken from @ens.frontend.syntax.node;
 import Span from @ens.frontend.support.source;
@@ -764,22 +766,9 @@ public readField(TypeResolver resolver, Reporter reporter, FieldDeclarationNode 
             declaration.declaredType().span());
         fieldType = resolver.typeStore().errorType();
     }
-    let initializer = declaration.defaultValue();
-    Span modifierAt = declaration.name().span();
-    if (fieldType is FixedArrayType && modifiers.declaresLazy) {
-        reporter.report("Field '{name}' is a fixed-size array, which is stored inside each struct "
-            + "value, so it cannot be a lazy const. Remove 'lazy' from '{name}'.",
-            modifiers.lazyModifierSpan(modifierAt));
-        fieldType = resolver.typeStore().errorType();
-    } else if (fieldType is FixedArrayType && modifiers.declaresStatic) {
-        reporter.report("Field '{name}' is a fixed-size array, which is stored inside each struct "
-            + "value, so it cannot be 'static'. Remove 'static' from '{name}'.",
-            modifiers.staticModifierSpan(modifierAt));
-        fieldType = resolver.typeStore().errorType();
-    } else if (fieldType is FixedArrayType && initializer != null) {
-        reporter.report("Field '{name}' is a fixed-size array, which starts with every element at 0, "
-            + "so it cannot have a value. Remove '= ...' from '{name}'.", initializer.span());
-        fieldType = resolver.typeStore().errorType();
+    if (fieldType is FixedArrayType) {
+        fieldType = checkInlineArrayField(resolver, reporter, declaration, owner, names, modifiers,
+            fieldType);
     }
     Visibility visibility = memberVisibility(modifiers, owner, "Field", name, reporter, names);
     // A lazy const is written 'static' too, but it holds no compile-time value as a static const
@@ -788,6 +777,87 @@ public readField(TypeResolver resolver, Reporter reporter, FieldDeclarationNode 
     return new Field(name, fieldType, visibility, modifiers.declaresWeak, modifiers.declaresConst,
         compileTimeStatic, modifiers.declaresLazy, declaration.defaultValue()?.span(),
         declaration.name().span(), owner, declaration.green());
+}
+
+// The refusals of a fixed-size array field of an 'external struct'. Each problem gets its own
+// message, so applying every suggested edit leaves a field that compiles. A field with any
+// problem is an error type, so no later phase reads it as an array.
+checkInlineArrayField(TypeResolver resolver, Reporter reporter, FieldDeclarationNode declaration,
+                      DeclaredType owner, TypeNames names, MemberModifiers modifiers,
+                      FixedArrayType fieldType) -> Type {
+    string name = declaration.name().text();
+    Span nameAt = declaration.name().span();
+    string shownType = names.quoted(fieldType);
+    bool refused = false;
+    if (fieldType.element() is FixedArrayType) {
+        long total = flattenedLength(fieldType);
+        string example = total > 2147483647 ? "" : ", such as 'ulong[{total}] {name}'";
+        reporter.report("Field '{name}' of the external struct {names.quotedName(owner)} has type "
+            + "{shownType}, which is an array of arrays. C reads the elements of a fixed-size array "
+            + "one value at a time, so each element must be a number or 'bool'. Write one array of "
+            + "numbers in its place, with the lengths multiplied out{example}.", nameAt);
+        refused = true;
+    } else if (!fixedElementAllowed(fieldType.element())) {
+        string element = names.quoted(fieldType.element());
+        reporter.report("Field '{name}' of the external struct {names.quotedName(owner)} has type "
+            + "{shownType}, but C reads the elements of a fixed-size array one value at a time, so "
+            + "each element must be a number or 'bool'. Change {element} in {shownType} to a "
+            + "number or 'bool', such as 'ulong[{fieldType.length()}] {name}'.", nameAt);
+        refused = true;
+    }
+    if (modifiers.declaresLazy) {
+        reporter.report("Field '{name}' is a fixed-size array, which is stored inside each struct "
+            + "value, so it cannot be a lazy const. Remove 'lazy' from '{name}'.",
+            modifiers.lazyModifierSpan(nameAt));
+        refused = true;
+    }
+    if (modifiers.declaresStatic) {
+        reporter.report("Field '{name}' is a fixed-size array, which is stored inside each struct "
+            + "value, so it cannot be 'static'. Remove 'static' from '{name}'.",
+            modifiers.staticModifierSpan(nameAt));
+        refused = true;
+    }
+    let initializer = declaration.defaultValue();
+    if (initializer != null) {
+        reporter.report("Field '{name}' is a fixed-size array, which starts with every element "
+            + "at 0, so it cannot have a value. Remove '= ...' from '{name}'.", initializer.span());
+        refused = true;
+    }
+    return refused ? resolver.typeStore().errorType() : fieldType;
+}
+
+// The element of a fixed-size array field, which C reads one machine value at a time.
+fixedElementAllowed(Type element) -> bool {
+    return element is PrimitiveType && convert.abiScalar(element);
+}
+
+// The number of elements a fixed-size array holds when its arrays are flattened into one, capped
+// just above the largest length a fixed-size array can have.
+flattenedLength(Type type) -> long {
+    long limit = 2147483647;
+    if (!(type is FixedArrayType)) {
+        return 1;
+    }
+    long inner = flattenedLength(type.element());
+    if (inner > limit) {
+        return limit + 1;
+    }
+    long total = type.length() * inner;
+    return total > limit ? limit + 1 : total;
+}
+
+// Whether a field is declared with a fixed-size array type, possibly nullable. readField reports
+// such a field's refusals, so the shape checks leave it alone.
+isInlineArrayDeclaration(FieldDeclarationNode declaration) -> bool {
+    let written = declaration.declaredType();
+    switch (written) {
+        is OptionalTypeNode optional -> {
+            return optional.inner() is FixedArrayTypeNode;
+        },
+        default -> {
+        },
+    }
+    return written is FixedArrayTypeNode;
 }
 
 // The refusal of 'void' as the type of field 'name', whose value a lazy const builds in its
@@ -807,7 +877,7 @@ voidFieldRefusal(string name, bool isLazy) -> string {
 // reference. The initializer's own rules are in the constants phase.
 public checkStaticFieldShape(Reporter reporter, FieldDeclarationNode declaration, Field field,
                              TypeNames names) {
-    if (field.type() is ErrorType) {
+    if (field.type() is ErrorType && isInlineArrayDeclaration(declaration)) {
         return;
     }
     let modifiers = fieldModifiers(declaration);
@@ -850,7 +920,7 @@ public checkStaticFieldShape(Reporter reporter, FieldDeclarationNode declaration
 // one's.
 public checkLazyFieldShape(Reporter reporter, FieldDeclarationNode declaration, Field field,
                            TypeNames names) {
-    if (field.type() is ErrorType) {
+    if (field.type() is ErrorType && isInlineArrayDeclaration(declaration)) {
         return;
     }
     let modifiers = fieldModifiers(declaration);
