@@ -358,17 +358,20 @@ public class TypeResolver {
             return this.store.errorType();
         }
         string elementName = typenames.display(element);
-        string written = elementName + this.fixedArrayBrackets(fixed);
+        string written = this.arraySpelling(fixed, elementName, false);
         if (!this.reportFixedLengths(fixed)) {
             this.report("'{written}' is a fixed-size array. C lays such an array out inline, so only a "
                 + "field of an 'external struct' can have one.", fixed.span());
             this.semaResult.setType(fixed.green(), this.store.errorType());
             return this.store.errorType();
         }
+        // A new array starts every slot at the element's zero value. A reference element has none,
+        // so its managed element is nullable.
+        string managedElement = convert.isDefaultable(element) ? elementName : elementName + "?";
         string optionalMark = nullable ? "?" : "";
-        string value = nullable ? "null" : "new " + elementName + this.fixedArrayAllocation(fixed);
-        string declaration = elementName + this.fixedArrayManaged(fixed) + optionalMark + " " + name
-            + " = " + value;
+        string value = nullable ? "null" : this.newArray(fixed, managedElement);
+        string declaration = this.arraySpelling(fixed, managedElement, true) + optionalMark + " "
+            + name + " = " + value;
         if (isField) {
             this.report("'{written}' is a fixed-size array. C lays such an array out inline, so only a "
                 + "field of an 'external struct' can have one. Write '{declaration}' for an array that "
@@ -382,11 +385,17 @@ public class TypeResolver {
         return this.store.errorType();
     }
 
-    // The element type at the innermost level of a fixed-size array: 'ulong' for 'ulong[2][16]'.
+    // The element type at the innermost level of a fixed-size array: 'ulong' for 'ulong[2][16]' and
+    // for 'ulong[2]?[16]'.
     innermostElement(TypeNode reference) -> TypeNode {
         switch (reference) {
             is FixedArrayTypeNode fixed -> {
                 return this.innermostElement(fixed.element());
+            },
+            is OptionalTypeNode optional -> {
+                if (optional.inner() is FixedArrayTypeNode) {
+                    return this.innermostElement(optional.inner());
+                }
             },
             default -> {
             },
@@ -394,11 +403,37 @@ public class TypeResolver {
         return reference;
     }
 
-    // The lengths as written, outermost last: '[2][16]' for 'ulong[2][16]'.
-    fixedArrayBrackets(TypeNode reference) -> string {
+    // A fixed-size array over 'base', with its lengths as written ('ulong[2][16]') or as Ens
+    // manages it ('ulong[][]'). A nullable array inside it puts its '?' at its own level: 'ulong[]?[]'.
+    arraySpelling(TypeNode reference, string base, bool managed) -> string {
         switch (reference) {
             is FixedArrayTypeNode fixed -> {
-                return this.fixedArrayBrackets(fixed.element()) + "[" + fixed.length().text() + "]";
+                string bracket = managed ? "[]" : "[" + fixed.length().text() + "]";
+                return this.arraySpelling(fixed.element(), base, managed) + bracket;
+            },
+            is OptionalTypeNode optional -> {
+                if (optional.inner() is FixedArrayTypeNode) {
+                    return this.arraySpelling(optional.inner(), base, managed) + "?";
+                }
+            },
+            default -> {
+            },
+        }
+        return base;
+    }
+
+    // The 'new' expression that allocates a fixed-size array as Ens manages it: 'new ulong[16][2]'
+    // for 'ulong[2][16]', and 'new ulong[]?[16]' for 'ulong[2]?[16]'.
+    newArray(TypeNode reference, string base) -> string {
+        return "new " + this.allocatedElement(reference, base) + this.allocationLengths(reference);
+    }
+
+    // The lengths of a 'new' allocation, outermost first: '[16][2]' for 'ulong[2][16]'. A nullable
+    // array ends them, because its slots start as null and hold no length of their own.
+    allocationLengths(TypeNode reference) -> string {
+        switch (reference) {
+            is FixedArrayTypeNode fixed -> {
+                return "[" + fixed.length().text() + "]" + this.allocationLengths(fixed.element());
             },
             default -> {
             },
@@ -406,29 +441,22 @@ public class TypeResolver {
         return "";
     }
 
-    // The lengths of one 'new' allocation, outermost first: '[16][2]' for 'ulong[2][16]'.
-    fixedArrayAllocation(TypeNode reference) -> string {
+    // The element type a 'new' allocation names: 'ulong' for 'ulong[2][16]', and 'ulong[]?' for
+    // 'ulong[2]?[16]'.
+    allocatedElement(TypeNode reference, string base) -> string {
         switch (reference) {
             is FixedArrayTypeNode fixed -> {
-                return "[" + fixed.length().text() + "]"
-                    + this.fixedArrayAllocation(fixed.element());
+                return this.allocatedElement(fixed.element(), base);
+            },
+            is OptionalTypeNode optional -> {
+                if (optional.inner() is FixedArrayTypeNode) {
+                    return this.arraySpelling(optional, base, true);
+                }
             },
             default -> {
             },
         }
-        return "";
-    }
-
-    // The brackets of the array type Ens manages: '[][]' for 'ulong[2][16]'.
-    fixedArrayManaged(TypeNode reference) -> string {
-        switch (reference) {
-            is FixedArrayTypeNode fixed -> {
-                return "[]" + this.fixedArrayManaged(fixed.element());
-            },
-            default -> {
-            },
-        }
-        return "";
+        return base;
     }
 
     // The type of a value C lays out inline: a fixed-size array, which may hold another, and which
@@ -499,6 +527,11 @@ public class TypeResolver {
                     return false;
                 }
                 return true;
+            },
+            is OptionalTypeNode optional -> {
+                if (optional.inner() is FixedArrayTypeNode) {
+                    return this.reportFixedLengths(optional.inner());
+                }
             },
             default -> {
             },
