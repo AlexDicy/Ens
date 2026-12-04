@@ -37,10 +37,12 @@ import Signature from model.typemembers;
 import TypeNames from model.typenames;
 import QuotedCode from model.typenames;
 import model.types;
+import model.convert;
 import Type from model.types;
 import ErrorType from model.types;
 import StringType from model.types;
 import OptionalType from model.types;
+import StructType from model.types;
 import ArrayType from model.types;
 import FunctionType from model.types;
 import PrimitiveType from model.types;
@@ -554,6 +556,15 @@ public final class SignatureCollector {
                     + "{this.names().quoted(returnType)}, and a C function can return at most one "
                     + "level of null. Write {nested}.", returnClause.returnedType().span());
             }
+            bool returnsStruct = returnType is StructType
+                || (returnType is OptionalType && returnType.inner() is StructType);
+            if (returnsStruct) {
+                this.fileReporter.report("External function '{name}' returns "
+                    + "{this.names().quoted(returnType)}, and C cannot return a struct by value "
+                    + "yet. Remove the return type, and declare the result as an 'out' parameter "
+                    + "of type {this.names().quoted(returnType)} instead.",
+                    returnClause.returnedType().span());
+            }
         }
         let parameterList = declaration.parameters();
         let parameters = new List<Parameter>();
@@ -571,8 +582,19 @@ public final class SignatureCollector {
             if (isOut && !outParameterAllowed(parameterType) && !isArrayParameter(parameterType)) {
                 this.fileReporter.report("Out parameter '{parameterName}' of '{name}' has type "
                     + "{this.names().quoted(parameterType)}, but an 'out' parameter must be a "
-                    + "primitive such as 'int', or an external type. Change the type of "
-                    + "'{parameterName}', or remove 'out'.", parameterSpan);
+                    + "primitive such as 'int', an external type, or an 'external struct'. Change "
+                    + "the type of '{parameterName}', or remove 'out'.", parameterSpan);
+            }
+            if (isOut && parameterType is StructType) {
+                let owner = stringFieldOwner(parameterType);
+                if (owner != null) {
+                    string field = stringFieldName(owner);
+                    this.fileReporter.report("Out parameter '{parameterName}' of '{name}' has type "
+                        + "{this.names().quoted(parameterType)}, and C cannot write back the string "
+                        + "field '{field}' of {this.names().quotedName(owner)}. Change the type of "
+                        + "'{field}' to an external type, declared with 'external type', and read "
+                        + "its text with 'fromCString()' after the call.", parameterSpan);
+                }
             }
             if (!(parameterType is ErrorType)) {
                 let nested = nestedOptionalAcrossC(parameterType, this.names());
@@ -581,6 +603,17 @@ public final class SignatureCollector {
                         + "'{name}' has type {this.names().quoted(parameterType)}, and a C "
                         + "function can take at most one level of null. Write {nested}.",
                         parameterSpan);
+                }
+                Type shape = parameterType;
+                if (shape is OptionalType) {
+                    shape = shape.inner();
+                }
+                if (shape is StructType && !shape.isExternal() && !isOut) {
+                    this.fileReporter.report("Parameter '{parameterName}' of external function "
+                        + "'{name}' has type {this.names().quoted(parameterType)}, which is a "
+                        + "struct C cannot read. Write 'external' before 'struct' where "
+                        + "{this.names().quoted(shape)} is declared, so its fields take the "
+                        + "layout C uses.", parameterSpan);
                 }
                 Type bare = parameterType;
                 if (bare is OptionalType) {
@@ -621,7 +654,7 @@ public final class SignatureCollector {
                             + "'out' parameter. Remove 'out': C can already write into the "
                             + "elements of an array parameter.", parameterSpan);
                     }
-                    if (!abiScalar(bare.element())) {
+                    if (!convert.abiScalar(bare.element())) {
                         this.fileReporter.report("Parameter '{parameterName}' of external function "
                             + "'{name}' has type {this.names().quoted(parameterType)}, but the "
                             + "elements of an array passed to C must be a primitive such as "
@@ -680,7 +713,7 @@ public final class SignatureCollector {
     // Ens reads.
     checkCallbackSignature(FunctionType callback, string parameterName, string name, Span span) {
         for (let taken in callback.parameterTypes()) {
-            if (callbackCrossing(taken)) {
+            if (convert.callbackCrossing(taken)) {
                 continue;
             }
             if (taken is StringType) {
@@ -697,7 +730,7 @@ public final class SignatureCollector {
                 + "as the value the function runs with. Change that parameter's type.", span);
         }
         let returned = callback.returnType();
-        if (types.isVoidType(returned) || callbackCrossing(returned)) {
+        if (types.isVoidType(returned) || convert.callbackCrossing(returned)) {
             return;
         }
         this.fileReporter.report("Parameter '{parameterName}' of external function '{name}' "
@@ -1071,29 +1104,6 @@ isArrayParameter(Type type) -> bool {
     return type is ArrayType;
 }
 
-// The scalar shapes that can cross the C ABI boundary directly.
-abiScalar(Type type) -> bool {
-    if (type is ExternalType) {
-        return true;
-    }
-    if (type is PrimitiveType) {
-        return switch (type.kind()) {
-            Decimal, Void -> false,
-            default -> true,
-        };
-    }
-    return false;
-}
-
-// What a function the C library calls takes and gives back: one machine value, so a scalar, or an
-// external handle that may be null, whose absence is the null pointer.
-callbackCrossing(Type type) -> bool {
-    if (abiScalar(type)) {
-        return true;
-    }
-    return type is OptionalType && type.inner() is ExternalType;
-}
-
 // The one-level spelling in quotes to write for a type nullable at more than one level, which cannot cross
 // the C boundary, or null when the type can. A C parameter or result is one machine value whose
 // absence is a null pointer or a zero handle, so exactly one level fits.
@@ -1108,12 +1118,43 @@ nestedOptionalAcrossC(Type type, TypeNames names) -> string? {
     return names.quotedNullable(core);
 }
 
+// The external struct that declares a 'string' field, which is the struct itself or one nested in it
+// by value, or null when no field of the struct, nested or not, is a string.
+stringFieldOwner(StructType structType) -> StructType? {
+    for (let field in structType.fields()) {
+        Type fieldType = field.type();
+        if (convert.isTextType(fieldType)) {
+            return structType;
+        }
+        if (fieldType is StructType && fieldType.isExternal()) {
+            let nested = stringFieldOwner(fieldType);
+            if (nested != null) {
+                return nested;
+            }
+        }
+    }
+    return null;
+}
+
+// The name of the first 'string' field the struct declares itself.
+stringFieldName(StructType structType) -> string {
+    for (let field in structType.fields()) {
+        if (convert.isTextType(field.type())) {
+            return field.name();
+        }
+    }
+    return "";
+}
+
 outParameterAllowed(Type type) -> bool {
+    if (type is StructType) {
+        return type.isExternal();
+    }
     Type bare = type;
     if (bare is OptionalType) {
         bare = bare.inner();
     }
-    return abiScalar(bare);
+    return convert.abiScalar(bare);
 }
 
 unquote(string text) -> string {
