@@ -766,7 +766,7 @@ public readField(TypeResolver resolver, Reporter reporter, FieldDeclarationNode 
             declaration.declaredType().span());
         fieldType = resolver.typeStore().errorType();
     }
-    if (fieldType is FixedArrayType) {
+    if (isInlineArrayDeclaration(declaration)) {
         fieldType = checkInlineArrayField(resolver, reporter, declaration, owner, names, modifiers,
             fieldType);
     }
@@ -779,42 +779,30 @@ public readField(TypeResolver resolver, Reporter reporter, FieldDeclarationNode 
         declaration.name().span(), owner, declaration.green());
 }
 
-// The refusals of a fixed-size array field of an 'external struct'. Each problem gets its own
-// message, so applying every suggested edit leaves a field that compiles. A field with any
-// problem is an error type, so no later phase reads it as an array.
+// The refusals of a fixed-size array field. Each problem gets its own message, so applying every
+// suggested edit leaves a field that compiles. The element and lazy or static refusals are
+// reported from the declaration, so they show even when the array's length or element type
+// already failed to resolve. A field with any problem is an error type, so no later phase reads
+// it as an array.
 checkInlineArrayField(TypeResolver resolver, Reporter reporter, FieldDeclarationNode declaration,
                       DeclaredType owner, TypeNames names, MemberModifiers modifiers,
-                      FixedArrayType fieldType) -> Type {
+                      Type fieldType) -> Type {
     string name = declaration.name().text();
     Span nameAt = declaration.name().span();
-    string shownType = names.quoted(fieldType);
-    bool refused = false;
-    if (fieldType.element() is FixedArrayType) {
-        long total = flattenedLength(fieldType);
-        string example = total > 2147483647 ? "" : ", such as 'ulong[{total}] {name}'";
-        reporter.report("Field '{name}' of the external struct {names.quotedName(owner)} has type "
-            + "{shownType}, which is an array of arrays. C reads the elements of a fixed-size array "
-            + "one value at a time, so each element must be a number or 'bool'. Write one array of "
-            + "numbers in its place, with the lengths multiplied out{example}.", nameAt);
-        refused = true;
-    } else if (!fixedElementAllowed(fieldType.element())) {
-        string element = names.quoted(fieldType.element());
-        reporter.report("Field '{name}' of the external struct {names.quotedName(owner)} has type "
-            + "{shownType}, but C reads the elements of a fixed-size array one value at a time, so "
-            + "each element must be a number or 'bool'. Change {element} in {shownType} to a "
-            + "number or 'bool', such as 'ulong[{fieldType.length()}] {name}'.", nameAt);
-        refused = true;
+    bool inExternal = owner is StructType && owner.isExternal();
+    string storage = inExternal ? ", which is stored inside each struct value" : "";
+    bool refused = !(fieldType is FixedArrayType);
+    if (fieldType is FixedArrayType) {
+        refused = checkFixedArrayElement(reporter, name, nameAt, owner, names, fieldType);
     }
     if (modifiers.declaresLazy) {
-        reporter.report("Field '{name}' is a fixed-size array, which is stored inside each struct "
-            + "value, so it cannot be a lazy const. Remove 'lazy' from '{name}'.",
-            modifiers.lazyModifierSpan(nameAt));
+        reporter.report("Field '{name}' is a fixed-size array{storage}, so it cannot be a lazy "
+            + "const. Remove 'lazy' from '{name}'.", modifiers.lazyModifierSpan(nameAt));
         refused = true;
     }
     if (modifiers.declaresStatic) {
-        reporter.report("Field '{name}' is a fixed-size array, which is stored inside each struct "
-            + "value, so it cannot be 'static'. Remove 'static' from '{name}'.",
-            modifiers.staticModifierSpan(nameAt));
+        reporter.report("Field '{name}' is a fixed-size array{storage}, so it cannot be 'static'. "
+            + "Remove 'static' from '{name}'.", modifiers.staticModifierSpan(nameAt));
         refused = true;
     }
     let initializer = declaration.defaultValue();
@@ -824,6 +812,31 @@ checkInlineArrayField(TypeResolver resolver, Reporter reporter, FieldDeclaration
         refused = true;
     }
     return refused ? resolver.typeStore().errorType() : fieldType;
+}
+
+// The element refusal of a fixed-size array field whose type resolved: an array of arrays, or an
+// element that is not a number or 'bool'.
+checkFixedArrayElement(Reporter reporter, string name, Span nameAt, DeclaredType owner,
+                       TypeNames names, FixedArrayType fieldType) -> bool {
+    string shownType = names.quoted(fieldType);
+    if (fieldType.element() is FixedArrayType) {
+        long total = flattenedLength(fieldType);
+        string example = total > 2147483647 ? "" : ", such as 'ulong[{total}] {name}'";
+        reporter.report("Field '{name}' of the external struct {names.quotedName(owner)} has type "
+            + "{shownType}, which is an array of arrays. C reads the elements of a fixed-size array "
+            + "one value at a time, so each element must be a number or 'bool'. Write one array of "
+            + "numbers in its place, with the lengths multiplied out{example}.", nameAt);
+        return true;
+    }
+    if (!fixedElementAllowed(fieldType.element())) {
+        string element = names.quoted(fieldType.element());
+        reporter.report("Field '{name}' of the external struct {names.quotedName(owner)} has type "
+            + "{shownType}, but C reads the elements of a fixed-size array one value at a time, so "
+            + "each element must be a number or 'bool'. Change {element} in {shownType} to a "
+            + "number or 'bool', such as 'ulong[{fieldType.length()}] {name}'.", nameAt);
+        return true;
+    }
+    return false;
 }
 
 // The element of a fixed-size array field, which C reads one machine value at a time.
@@ -847,7 +860,7 @@ flattenedLength(Type type) -> long {
 }
 
 // Whether a field is declared with a fixed-size array type, possibly nullable. readField reports
-// such a field's refusals, so the shape checks leave it alone.
+// such a field's refusals, including its static and lazy ones, so the shape checks leave it alone.
 isInlineArrayDeclaration(FieldDeclarationNode declaration) -> bool {
     let written = declaration.declaredType();
     switch (written) {
@@ -877,7 +890,7 @@ voidFieldRefusal(string name, bool isLazy) -> string {
 // reference. The initializer's own rules are in the constants phase.
 public checkStaticFieldShape(Reporter reporter, FieldDeclarationNode declaration, Field field,
                              TypeNames names) {
-    if (field.type() is ErrorType && isInlineArrayDeclaration(declaration)) {
+    if (isInlineArrayDeclaration(declaration)) {
         return;
     }
     let modifiers = fieldModifiers(declaration);
@@ -920,7 +933,7 @@ public checkStaticFieldShape(Reporter reporter, FieldDeclarationNode declaration
 // one's.
 public checkLazyFieldShape(Reporter reporter, FieldDeclarationNode declaration, Field field,
                            TypeNames names) {
-    if (field.type() is ErrorType && isInlineArrayDeclaration(declaration)) {
+    if (isInlineArrayDeclaration(declaration)) {
         return;
     }
     let modifiers = fieldModifiers(declaration);
