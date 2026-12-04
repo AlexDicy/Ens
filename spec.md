@@ -2086,6 +2086,8 @@ read(HANDLE h, byte[] buf) -> uint {
 - To read a NUL-terminated C string that a C function hands back as a foreign handle, call `fromCString` from the `@std.ffi` module: it accepts a value of any external type and copies the bytes the handle points to into a new Ens string, returning `string?`. A null handle returns `null`, so an unset value stays distinct from an empty one. Freeing the C buffer stays the caller's responsibility.
 - A function value passed to a C function crosses as a code pointer the library can call, which the compiler builds from the lambda written at that call site, so the value must be a lambda that captures nothing written where the call is: C is handed the function's code alone and can reach nothing the function kept.
 - A `null` passed for a parameter whose function type is nullable crosses as the null pointer, which the library reads as no callback.
+- An `external` function value that C calls on a thread the runtime did not start runs on that thread, and that thread runs no task.
+- A wait in such a function blocks that thread instead of parking a task, as a wait on the main thread does.
 - A parameter of an `external` function that takes a function value cannot be a function type that declares `throws`, because a throwing function's code takes one more argument, the slot the thrown value is written through, which C never passes.
 - A function type written `external (…) -> R`, as in `external (int) -> void`, is a C function pointer: one machine value that C can call and hand back.
 - Its parameters and its result each cross as one machine value: a primitive, an external type, or a nullable external type, and the result may also be `void`.
