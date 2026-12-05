@@ -11,12 +11,14 @@ import @ens.sema.model.typenames;
 import @ens.sema.model.types;
 import Type from @ens.sema.model.types;
 import ArrayType from @ens.sema.model.types;
+import FixedArrayType from @ens.sema.model.types;
 import PrimitiveKind from @ens.sema.model.types;
 import EirArrayNew from eir.model;
 import EirArrayLength from eir.model;
 import EirAccess from eir.model;
 import EirBoundsCheck from eir.model;
 import EirElementAddress from eir.model;
+import EirInlineElementAddress from eir.model;
 import EirConstInt from eir.model;
 import EirBinary from eir.model;
 import EirBinaryOp from eir.model;
@@ -361,12 +363,16 @@ public lowerSubscript(LoweringContext lowering, SubscriptExpressionNode node) ->
 
 // The address of the element 'xs[i]' names, bounds checked. The array is borrowed: an expression
 // that produced one, as 'names()[0]' does, is parked in a slot the enclosing scope owns, so the
-// array outlives the read and is released exactly once however the element is used.
+// array outlives the read and is released exactly once however the element is used. A fixed-size
+// array is stored inside its struct, so its element is addressed from the address of the field.
 public lowerElementAddress(LoweringContext lowering, SubscriptExpressionNode node,
                            EirAccess access) -> long {
     let arrayType = lowering.typeOf(node.object());
     if (arrayType == null) {
         return -1;
+    }
+    if (arrayType is FixedArrayType) {
+        return lowerInlineElementAddress(lowering, node, arrayType, access);
     }
     if (!(arrayType is ArrayType)) {
         lowering.unsupported("indexing {lowering.names().quoted(arrayType)}", node.span());
@@ -385,12 +391,39 @@ public lowerElementAddress(LoweringContext lowering, SubscriptExpressionNode nod
         lowering.lineAt(node.span()));
 }
 
+lowerInlineElementAddress(LoweringContext lowering, SubscriptExpressionNode node,
+                          FixedArrayType arrayType, EirAccess access) -> long {
+    long base = places.lowerAddress(lowering, node.object(), access);
+    if (base < 0) {
+        if (!lowering.failed()) {
+            lowering.internalError("the fixed-size array '{typenames.display(arrayType)}' has no "
+                + "storage to index", node.object().span());
+        }
+        return -1;
+    }
+    let builder = lowering.builder();
+    let longType = lowering.store().primitive(PrimitiveKind.Long);
+    long index = expressions.lowerConverted(lowering, node.index(), longType);
+    if (index < 0) {
+        return -1;
+    }
+    long length = builder.newTemp(longType);
+    builder.append(new EirConstInt(length, longType, arrayType.length()));
+    builder.append(new EirBoundsCheck(length, index, access, lowering.lineAt(node.span())));
+    long address = builder.newTemp(arrayType.element());
+    builder.append(new EirInlineElementAddress(address, arrayType.element(), base, index));
+    return address;
+}
+
 // The line names the subscript in the panic trace an out-of-bounds index prints; the checks the
 // compiler's own loops emit carry none, because their indexes are always in range.
 public elementAddress(LoweringContext lowering, long array, long index, Type elementType,
                       EirAccess access, long line = -1) -> long {
     let builder = lowering.builder();
-    builder.append(new EirBoundsCheck(array, index, access, line));
+    let longType = lowering.store().primitive(PrimitiveKind.Long);
+    long length = builder.newTemp(longType);
+    builder.append(new EirArrayLength(length, longType, array));
+    builder.append(new EirBoundsCheck(length, index, access, line));
     long address = builder.newTemp(elementType);
     builder.append(new EirElementAddress(address, elementType, array, index));
     return address;
