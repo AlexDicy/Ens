@@ -2,11 +2,14 @@
 // pointer followed by one word per capture under the usual 32-byte header, and its descriptor
 // slot stays null. A lambda with nothing to capture is an immortal read-only global instead.
 import EirCallee from eir.model;
+import EirCodePointer from eir.model;
+import EirCodeCall from eir.model;
 import EirClosureCall from eir.model;
 import EirClosureCapture from eir.model;
 import EirClosureNew from eir.model;
 import Type from @ens.sema.model.types;
 import FunctionType from @ens.sema.model.types;
+import @ens.sema.model.types;
 import TypeRef from @ens.llvm.types;
 import Value from @ens.llvm.values;
 import @ens.llvm.instructions;
@@ -18,6 +21,7 @@ import EmissionFrame from emit.context;
 import TraceSite from emit.traces;
 import emit.exceptions;
 import emit.signatures;
+import emit.threadrecords;
 import support.primitives;
 import List from @std.collections.list;
 
@@ -86,6 +90,95 @@ public performClosureCall(ModuleEmitter emitter, EmissionFrame frame, FunctionTy
     return instructions.buildCall(emitter.builder,
         signatures.calleeType(emitter, calleeFor("", functionType)), target,
         argumentValues.toArray(), "");
+}
+
+// A C function pointer for a body: a thunk with C's own signature that calls the body and forwards
+// C's arguments unchanged. A lambda body takes the object its closure value holds, which for a
+// lambda that captures nothing is the read-only global the compiler emits for it, so the thunk
+// supplies that object; a named function takes its arguments alone. Each module that needs the
+// pointer defines its own thunk, which is private to it, named after the body.
+public emitCodePointer(ModuleEmitter emitter, EmissionFrame frame, EirCodePointer pointer) -> string {
+    let functionType = primitives.functionOf(pointer.type);
+    if (functionType == null) {
+        return "Internal: code.pointer produces a non-function type in {frame.symbol()}";
+    }
+    frame.define(pointer.result, callbackThunk(emitter, functionType, pointer.targetSymbol,
+        pointer.closureBody));
+    return "";
+}
+
+// A call through a C function pointer: the arguments as C takes them, with no object ahead of them.
+// The call is marked on the thread's record, as a foreign call is, because C may keep the thread
+// for a while.
+public emitCodeCall(ModuleEmitter emitter, EmissionFrame frame, EirCodeCall call) -> string {
+    let runtime = emitter.runtime;
+    let parameters = new List<TypeRef>();
+    for (let parameterType in call.parameterTypes) {
+        parameters.push(emitter.mapType(parameterType));
+    }
+    let arguments = new List<Value>();
+    for (let argument in call.arguments) {
+        arguments.push(frame.value(argument));
+    }
+    TypeRef returned = runtime.voidType;
+    if (!types.isVoidType(call.type)) {
+        returned = emitter.mapType(call.type);
+    }
+    let record = runtime.call(threadrecords.callEnterRuntime(runtime), [], "call.record");
+    let produced = instructions.buildCall(emitter.builder, returned.functionType(parameters.toArray()),
+        frame.value(call.code), arguments.toArray(), call.result >= 0 ? "code.result" : "");
+    runtime.call(threadrecords.callLeaveRuntime(runtime), [record], "");
+    if (call.result >= 0) {
+        frame.define(call.result, produced);
+    }
+    return "";
+}
+
+public callbackThunk(ModuleEmitter emitter, FunctionType functionType, string symbol,
+                     bool closureBody) -> Value {
+    string name = ".callback." + symbol;
+    let known = emitter.functionValue(name);
+    if (known != null) {
+        return known;
+    }
+    let runtime = emitter.runtime;
+    let parameters = new List<TypeRef>();
+    for (let parameterType in functionType.parameterTypes()) {
+        parameters.push(emitter.mapType(parameterType));
+    }
+    bool answers = !types.isVoidType(functionType.returnType());
+    TypeRef returned = runtime.voidType;
+    if (answers) {
+        returned = emitter.mapType(functionType.returnType());
+    }
+    let definition = runtime.beginDefinition(name, returned.functionType(parameters.toArray()));
+    let builder = runtime.builder;
+    let arguments = new List<Value>();
+    if (closureBody) {
+        arguments.push(immortalObject(emitter, symbol, bodyValue(emitter, symbol, functionType)));
+    }
+    for (long i = 0; i < functionType.parameterTypes().length; i++) {
+        arguments.push(runtime.parameter(definition, i as uint));
+    }
+    EirCallee callee = calleeFor("", functionType);
+    Value target = runtime.nullPointer();
+    if (closureBody) {
+        target = memory.buildLoad(builder, runtime.pointerType, arguments.get(0), "callback.code");
+    } else {
+        callee = new EirCallee(symbol, null, functionType.parameterTypes(),
+            functionType.returnType());
+        target = signatures.calleeValue(emitter, callee);
+    }
+    let produced = instructions.buildCall(builder, signatures.calleeType(emitter, callee), target,
+        arguments.toArray(), answers ? "callback.result" : "");
+    if (answers) {
+        instructions.buildRet(builder, produced);
+    } else {
+        instructions.buildRetVoid(builder);
+    }
+    let thunk = runtime.endDefinition(definition);
+    emitter.defineFunction(name, thunk.function, thunk.type);
+    return thunk.function;
 }
 
 // The body's value, declared here when this module only creates the closure. A lambda written in

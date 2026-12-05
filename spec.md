@@ -936,6 +936,11 @@ Within one platform the base names must be in the same order, because they are l
 Only a package whose sources are the user's own may list one: the program, a workspace member or an overridden package.
 A fetched package or the standard library embeds only files inside its own folder, because those are the files it was published with.
 
+`subsystem "windows";` links a Windows program so that it starts with no console window, as a program started from Explorer or a scheduled task does.
+`subsystem "console";` is the default, and a package with no `subsystem` line is a console program.
+Only the package being built reads it, so a dependency's line does not change the program, and other platforms ignore it.
+A windowed program that a terminal starts has no standard output, and `print` writes nothing to a console the program opens later.
+
 ---
 
 The toolchain is one command, `ens`, with a subcommand for each thing it does.
@@ -1913,7 +1918,7 @@ let g = [[1, 2], [3, 4]];          // nested literal -> int[][]
 let h = [[1], []];                 // empty inner adopts first inner's type
 ```
 
-A list literal written where a `FrozenList<T>` is declared builds the frozen list from the array its elements make, which becomes its store, so nothing is copied and no `frozen()` call is written: `FrozenList<string> names = ["in", "out", "err"];` gives the same value as `["in", "out", "err"].frozen()`.
+A list literal written where a `FrozenList<T>` is expected, in a declaration or as an argument to a parameter of that type, builds the frozen list from the array its elements make, which becomes its store, so nothing is copied and no `frozen()` call is written: `FrozenList<string> names = ["in", "out", "err"];` gives the same value as `["in", "out", "err"].frozen()`, and so does `count(["in", "out", "err"])` for `count(FrozenList<string> values)`.
 
 `...xs` among the elements puts every element of the array `xs` there, in order, so `[...head, middle, ...tail]` builds one array from two and a value between them.
 Each spread counts as elements of its array's element type for the rules above, so `long[] wide = [...ints, 3L];` converts every element of an `int[]`, and every element is read in the order written before the array is made.
@@ -2080,6 +2085,40 @@ read(HANDLE h, byte[] buf) -> uint {
 - A `string` argument is converted automatically to a NUL-terminated UTF-8 buffer at the call boundary. The C function must not retain that pointer past the call.
 - A `null` passed for a `string?` or `byte[]?` parameter crosses as the null pointer.
 - To read a NUL-terminated C string that a C function hands back as a foreign handle, call `fromCString` from the `@std.ffi` module: it accepts a value of any external type and copies the bytes the handle points to into a new Ens string, returning `string?`. A null handle returns `null`, so an unset value stays distinct from an empty one. Freeing the C buffer stays the caller's responsibility.
+- A function value passed to a C function crosses as a code pointer the library can call, which the compiler builds from the lambda written at that call site, so the value must be a lambda that captures nothing written where the call is: C is handed the function's code alone and can reach nothing the function kept.
+- A `null` passed for a parameter whose function type is nullable crosses as the null pointer, which the library reads as no callback.
+- An `external` function value that C calls on a thread the runtime did not start runs on that thread, and that thread runs no task.
+- A wait in such a function blocks that thread instead of parking a task, as a wait on the main thread does.
+- A parameter of an `external` function that takes a function value cannot be a function type that declares `throws`, because a throwing function's code takes one more argument, the slot the thrown value is written through, which C never passes.
+- A function type written `external (…) -> R`, as in `external (int) -> void`, is a C function pointer: one machine value that C can call and hand back.
+- Its parameters and its result each cross as one machine value: a primitive, an external type, or a nullable external type, and the result may also be `void`.
+- An `external` function type cannot declare `throws`, and it is always shared, so writing `shared` with it is an error.
+- A lambda written for an `external` function type captures nothing, because C calls it with no place to keep a value from outside it.
+- A top-level function, written as `function` or as `module.function` for a function of another module, or a lambda that captures nothing, becomes a value of an `external` function type where it is written, and that value is a C function pointer.
+- Calling a value of an `external` function type calls the C function pointer, with the arguments as C takes them.
+- A value of an `external` function type may be passed to a C function, and a C function may return one, including a nullable one, which is `null` when C returns no function.
+- A non-nullable `external` function type is not checked against what C returns, so a function C may answer with `null` has to be received as the nullable form, `(external (int) -> void)?`, and checked with `!= null` before a call.
+- A struct or class may declare a field of an `external` function type, as in `external (int) -> void callback;`, and reading the field gives the function value, which is called as any other.
+- A struct declared `external struct` has the layout C gives a struct with the same fields, and it is built with the same literals and defaults as any struct, as in `Pair pair = {a: 1};`.
+- A field of an `external struct` is a number, a `bool`, a `string` or `string?`, an external type, an external function type, or another `external struct` held by value, and an external type, a `string?` or a function type field may be nullable.
+- A field of an `external struct` may also be a fixed-size array of numbers or `bool`, written with its length after the element type, as in `ulong[16] mask;`, and the length is a whole number from 1 to 2147483647.
+- A fixed-size array field is laid out inline, at the offset and with the size C gives it, and it crosses to C as part of its struct.
+- A fixed-size array field takes no value: a struct literal leaves it out, and every element starts at 0.
+- An element of a fixed-size array field is read and written by its index, as in `sig.mask[3]` and `sig.mask[3] = 0`, and an index outside 0 to the length minus 1 panics, as it does for an array.
+- An index written as a number outside that range is an error.
+- A fixed-size array field cannot be used as a whole, so assigning it, passing it, taking its `length`, looping over it, comparing or hashing the struct, and converting the struct to a string are each an error that names the field.
+- A fixed-size array may be written nowhere else, not as a local, a parameter, a class field or a field of an ordinary struct, and the compiler names the place.
+- A class, an ordinary struct, an array or a function value cannot be a field of an `external struct`, and the compiler names the field that has one.
+- A `string` or `string?` field is passed to C as the pointer to its bytes, valid only for the call, and a `string?` that is null is passed as NULL.
+- C may read the text during the call, but it must not keep the pointer.
+- `Name.byteSize`, read as a `uint`, is the size C gives the external struct `Name`, with its fields at the offsets C gives them, and it is a constant that cannot be assigned.
+- A parameter of an `external` function may be an `external struct`, which crosses as the address of a copy of the struct made for the call: C reads the copy during the call, a write C makes to it does not change the caller's value, and the pointer must not outlive the call.
+- A parameter of an `external struct` type may be nullable, as in `Stamp? stamp`, and it passes NULL when the argument is absent.
+- An `out` parameter may be an `external struct`, and C writes the fields back, so the caller reads what C set.
+- An `out` struct may not hold a `string` or `string?` field, because C would write a pointer the caller cannot own, and the compiler names the field.
+- Read the text through a field of an external type, and copy it with `fromCString()` after the call.
+- An `external` function cannot return a struct by value yet, so the result is declared as an `out` parameter instead.
+- What a C library hands the function it calls through such a parameter crosses as one machine value, so that function's parameters and its result are a primitive such as `long`, or an external type, and an external handle that may be null is one pointer: a `string`, an array or an object would reach the function as the pointer C holds, which is not the value Ens reads.
 
 Memory is managed automatically through Automatic Reference Counting (ARC).
 

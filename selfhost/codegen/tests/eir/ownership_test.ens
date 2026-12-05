@@ -19,6 +19,8 @@ import EirTakePtr from eir.model;
 import EirStorePtr from eir.model;
 import EirSlotAddress from eir.model;
 import EirElementAddress from eir.model;
+import EirInlineElementAddress from eir.model;
+import EirArrayLength from eir.model;
 import EirLoadPtr from eir.model;
 import EirFieldAddress from eir.model;
 import EirLoadSlot from eir.model;
@@ -39,6 +41,7 @@ import EirOptionalPayload from eir.model;
 import EirOptionalPresence from eir.model;
 import EirPayloadRead from eir.model;
 import PlaceRelation from eir.place;
+import PlaceRoot from eir.place;
 import eir.place;
 import eir.ownership;
 import eir.storage;
@@ -402,7 +405,9 @@ test "two element addresses through one index name the same place, through two d
     long other = builder.newTemp(longType);
     builder.append(new EirConstInt(other, longType, 1));
     long first = builder.newTemp(intType);
-    builder.append(new EirBoundsCheck(array, index, EirAccess.Read));
+    long length = builder.newTemp(longType);
+    builder.append(new EirArrayLength(length, longType, array));
+    builder.append(new EirBoundsCheck(length, index, EirAccess.Read));
     builder.append(new EirElementAddress(first, intType, array, index));
     long second = builder.newTemp(intType);
     builder.append(new EirElementAddress(second, intType, array, index));
@@ -425,6 +430,126 @@ test "two element addresses through one index name the same place, through two d
         "one index temp should name one place");
     try testing.assertTrue(place.relate(firstPlace, thirdPlace) == PlaceRelation.Unknown,
         "two index temps holding equal values are not decidably the same place");
+}
+
+test "an element of an inline array is a place inside its field, apart from the other fields" {
+    let analysis = try support.analyzeMain(
+        "external struct Sig \{\n"
+        + "    int flags = 0;\n"
+        + "    ulong[16] mask;\n"
+        + "\}\n"
+        + "main() \{\}\n");
+    let store = analysis.store();
+    let sig = try support.structNamed(analysis, "Sig");
+    let intType = store.primitive(PrimitiveKind.Int);
+    let longType = store.primitive(PrimitiveKind.Long);
+    let ulongType = store.primitive(PrimitiveKind.ULong);
+    let maskType = store.fixedArrayOf(ulongType, 16);
+    let builder = new EirFunctionBuilder("inline", false, null, [], ulongType);
+    long slot = builder.addSlot("sig", sig, true, false);
+    long slotAddress = builder.newTemp(sig);
+    builder.append(new EirSlotAddress(slotAddress, sig, slot));
+    long maskAddress = builder.newTemp(maskType);
+    builder.append(new EirFieldAddress(maskAddress, maskType, slotAddress, 1));
+    long flagsAddress = builder.newTemp(intType);
+    builder.append(new EirFieldAddress(flagsAddress, intType, slotAddress, 0));
+    long index = builder.newTemp(longType);
+    builder.append(new EirConstInt(index, longType, 3));
+    long other = builder.newTemp(longType);
+    builder.append(new EirConstInt(other, longType, 3));
+    long length = builder.newTemp(longType);
+    builder.append(new EirConstInt(length, longType, 16));
+    builder.append(new EirBoundsCheck(length, index, EirAccess.Read));
+    long first = builder.newTemp(ulongType);
+    builder.append(new EirInlineElementAddress(first, ulongType, maskAddress, index));
+    long second = builder.newTemp(ulongType);
+    builder.append(new EirInlineElementAddress(second, ulongType, maskAddress, index));
+    long third = builder.newTemp(ulongType);
+    builder.append(new EirInlineElementAddress(third, ulongType, maskAddress, other));
+    long loaded = builder.newTemp(ulongType);
+    builder.append(new EirLoadPtr(loaded, ulongType, first));
+    builder.terminate(new EirReturn(loaded));
+    let function = builder.finish();
+    try assertNoViolations(verify.verifyFunction(function));
+
+    let firstPlace = place.placeOf(function, first);
+    let secondPlace = place.placeOf(function, second);
+    let thirdPlace = place.placeOf(function, third);
+    let flagsPlace = place.placeOf(function, flagsAddress);
+    let maskPlace = place.placeOf(function, maskAddress);
+    if (firstPlace == null || secondPlace == null || thirdPlace == null || flagsPlace == null
+            || maskPlace == null) {
+        try testing.fail("an address has no place");
+        return;
+    }
+    try testing.assertEqual(firstPlace.root(), PlaceRoot.Slot);
+    try testing.assertEqual(firstPlace.steps().length(), 2L);
+    try testing.assertEqual(place.describe(function, first), "sig.mask[%{index}]");
+    try testing.assertTrue(place.relate(firstPlace, secondPlace) == PlaceRelation.Same,
+        "one index temp should name one element");
+    try testing.assertTrue(place.relate(firstPlace, thirdPlace) == PlaceRelation.Unknown,
+        "two index temps holding equal values are not decidably the same element");
+    try testing.assertTrue(place.relate(firstPlace, flagsPlace) == PlaceRelation.Different,
+        "an element of 'mask' cannot overlap 'flags'");
+    try testing.assertTrue(place.relate(firstPlace, maskPlace) == PlaceRelation.Unknown,
+        "an element lies inside its array without being the array");
+    try testing.assertTrue(place.typeOfPlace(function, firstPlace) == ulongType,
+        "the element has the type the array holds");
+}
+
+test "an inline element address that is not typed as the array's element is reported" {
+    let analysis = try support.analyzeMain(
+        "external struct Sig \{\n"
+        + "    ulong[16] mask;\n"
+        + "\}\n"
+        + "main() \{\}\n");
+    let store = analysis.store();
+    let sig = try support.structNamed(analysis, "Sig");
+    let intType = store.primitive(PrimitiveKind.Int);
+    let longType = store.primitive(PrimitiveKind.Long);
+    let ulongType = store.primitive(PrimitiveKind.ULong);
+    let maskType = store.fixedArrayOf(ulongType, 16);
+    let builder = new EirFunctionBuilder("mistyped", false, null, [], intType);
+    long slot = builder.addSlot("sig", sig, true, false);
+    long slotAddress = builder.newTemp(sig);
+    builder.append(new EirSlotAddress(slotAddress, sig, slot));
+    long maskAddress = builder.newTemp(maskType);
+    builder.append(new EirFieldAddress(maskAddress, maskType, slotAddress, 0));
+    long index = builder.newTemp(longType);
+    builder.append(new EirConstInt(index, longType, 0));
+    long element = builder.newTemp(intType);
+    builder.append(new EirInlineElementAddress(element, intType, maskAddress, index));
+    long loaded = builder.newTemp(intType);
+    builder.append(new EirLoadPtr(loaded, intType, element));
+    builder.terminate(new EirReturn(loaded));
+    try assertMentions(verify.verifyFunction(builder.finish()),
+        "inline_element_addr %{element} is typed int but the array holds ulong");
+}
+
+test "an inline element address over a struct instead of an array is reported" {
+    let analysis = try support.analyzeMain(
+        "external struct Sig \{\n"
+        + "    ulong[16] mask;\n"
+        + "\}\n"
+        + "main() \{\}\n");
+    let store = analysis.store();
+    let sig = try support.structNamed(analysis, "Sig");
+    let intType = store.primitive(PrimitiveKind.Int);
+    let longType = store.primitive(PrimitiveKind.Long);
+    let ulongType = store.primitive(PrimitiveKind.ULong);
+    let builder = new EirFunctionBuilder("whole", false, null, [], intType);
+    long slot = builder.addSlot("sig", sig, true, false);
+    long slotAddress = builder.newTemp(sig);
+    builder.append(new EirSlotAddress(slotAddress, sig, slot));
+    long index = builder.newTemp(longType);
+    builder.append(new EirConstInt(index, longType, 0));
+    long element = builder.newTemp(ulongType);
+    builder.append(new EirInlineElementAddress(element, ulongType, slotAddress, index));
+    long zero = builder.newTemp(intType);
+    builder.append(new EirConstInt(zero, intType, 0));
+    builder.terminate(new EirReturn(zero));
+    try assertMentions(verify.verifyFunction(builder.finish()),
+        "inline_element_addr %{element} indexes Sig, which is not a fixed-size array");
 }
 
 test "a struct receiver address is an opaque root, so identity against it stays unknown" {

@@ -1,6 +1,7 @@
 // Function values: the closure object a lambda evaluates to, the body it points at, and the call
 // through one. A lambda's body is an ordinary EIR function whose receiver is the closure object,
 // and a lambda inside a generic body is one function per instance, which its symbol names.
+import Span from @ens.frontend.support.source;
 import LambdaExpressionNode from @ens.frontend.syntax.generated.nodes;
 import CallExpressionNode from @ens.frontend.syntax.generated.nodes;
 import Expression from @ens.frontend.syntax.generated.nodes;
@@ -11,11 +12,14 @@ import SyntaxNode from @ens.frontend.syntax.node;
 import LambdaCapture from @ens.sema.model.lambdas;
 import LambdaInfo from @ens.sema.model.lambdas;
 import Parameter from @ens.sema.model.typemembers;
+import Signature from @ens.sema.model.typemembers;
 import @ens.sema.model.typemembers;
 import @ens.sema.model.typenames;
 import Type from @ens.sema.model.types;
 import @ens.sema.model.types;
 import EirClosureCall from eir.model;
+import EirCodePointer from eir.model;
+import EirCodeCall from eir.model;
 import EirObjectFieldAddress from eir.model;
 import EirTryClosureCall from eir.model;
 import EirClosureCapture from eir.model;
@@ -93,6 +97,21 @@ final class Suffixes {
     protected static const string closureDestructor = "$dtor";
 }
 
+// A top-level function's name written where an 'external' function value belongs, as the C code
+// pointer to its body. The sema result names the function the name stands for, so this needs only
+// that signature, and the type is the 'external' function type the name was checked against.
+public lowerFunctionName(LoweringContext lowering, Signature signature, Type type, Span span) -> long {
+    let info = lowering.index().infoFor(signature);
+    if (info == null) {
+        lowering.internalError("the function '{signature.name()}' has no indexed function", span);
+        return -1;
+    }
+    let codeBuilder = lowering.builder();
+    long code = codeBuilder.newTemp(type);
+    codeBuilder.append(new EirCodePointer(code, type, info.symbol(), false));
+    return code;
+}
+
 // A fresh function value: the closure object, then one store per capture. The object is zeroed,
 // so a capture is written into storage that holds nothing yet.
 public lowerCreation(LoweringContext lowering, LambdaExpressionNode node) -> long {
@@ -102,6 +121,17 @@ public lowerCreation(LoweringContext lowering, LambdaExpressionNode node) -> lon
         return -1;
     }
     Type functionType = lowering.substituted(info.type());
+    if (primitives.isExternalFunction(functionType)) {
+        let codeSymbol = lowering.index().lambdaSymbolOf(node.green(), lowering.substitution());
+        if (codeSymbol == null) {
+            lowering.internalError("this lambda has no lowered body to point at", node.span());
+            return -1;
+        }
+        let codeBuilder = lowering.builder();
+        long code = codeBuilder.newTemp(functionType);
+        codeBuilder.append(new EirCodePointer(code, functionType, codeSymbol, true));
+        return code;
+    }
     if (!lowering.supportsValueType(functionType)) {
         lowering.unsupported("a function value of type {lowering.names().quoted(functionType)}", node.span());
         return -1;
@@ -305,9 +335,12 @@ public lowerCall(LoweringContext lowering, CallExpressionNode call, Type calleeT
         result = builder.newTemp(returnType);
     }
     long line = lowering.lineAt(call.span());
-    if (!functionType.declaresThrows()) {
+    if (!functionType.declaresThrows() && !functionType.isExternal()) {
         builder.append(new EirClosureCall(result, returnType, closure, values.toArray(),
             parameterTypes, line));
+    } else if (functionType.isExternal()) {
+        builder.append(new EirCodeCall(result, returnType, closure, values.toArray(),
+            parameterTypes));
     } else {
         let errorType = lowering.errorType();
         if (errorType == null) {

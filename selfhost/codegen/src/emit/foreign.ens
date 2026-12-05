@@ -4,17 +4,23 @@
 import EirForeignCall from eir.model;
 import EirCStringLift from eir.model;
 import Type from @ens.sema.model.types;
+import StructType from @ens.sema.model.types;
+import OptionalType from @ens.sema.model.types;
 import @ens.sema.model.types;
+import @ens.sema.model.typenames;
+import @ens.sema.model.convert;
 import TypeRef from @ens.llvm.types;
 import Value from @ens.llvm.values;
 import @ens.llvm.globals;
 import @ens.llvm.instructions;
+import @ens.llvm.memory;
 import ModuleEmitter from emit.context;
 import EmissionFrame from emit.context;
 import RuntimeFunction from emit.runtime;
 import emit.bitpatterns;
 import emit.childprocess;
 import emit.clock;
+import emit.closures;
 import emit.console;
 import emit.contexts;
 import emit.errorkinds;
@@ -25,6 +31,7 @@ import emit.streams;
 import emit.system;
 import emit.threadrecords;
 import emit.threads;
+import support.cstruct;
 import support.primitives;
 import List from @std.collections.list;
 
@@ -36,9 +43,31 @@ public emitForeignCall(ModuleEmitter emitter, EmissionFrame frame, EirForeignCal
         let value = frame.value(call.arguments[i]);
         if (call.outFlags[i]) {
             arguments.push(value);
-        } else {
-            arguments.push(marshalled(emitter, value, call.parameterTypes[i]));
+            continue;
         }
+        if (cstruct.externalStructOf(call.parameterTypes[i]) != null) {
+            arguments.push(cStructArgument(emitter, frame, copyKey(call, i), value,
+                call.parameterTypes[i]));
+            continue;
+        }
+        string callback = call.callbackTargets[i];
+        if (callback.length > 0) {
+            let functionType = primitives.functionOf(call.parameterTypes[i]);
+            if (functionType == null) {
+                return "Internal: the callback argument {i + 1} of @{call.symbol} is declared "
+                    + "{typenames.display(call.parameterTypes[i])}, which is not a function type";
+            }
+            arguments.push(closures.callbackThunk(emitter, functionType, callback, true));
+            continue;
+        }
+        if (primitives.functionOf(call.parameterTypes[i]) != null
+                && !primitives.isOptionalType(call.parameterTypes[i])
+                && !primitives.isExternalFunction(call.parameterTypes[i])
+                && globals.isDeclaration(target.function)) {
+            return "Internal: the function value passed as argument {i + 1} of @{call.symbol} "
+                + "reached emission as its closure object, which C cannot call";
+        }
+        arguments.push(marshalled(emitter, value, call.parameterTypes[i]));
     }
     let runtime = emitter.runtime;
     Value? record = null;
@@ -402,25 +431,109 @@ foreignType(ModuleEmitter emitter, EirForeignCall call) -> TypeRef {
 }
 
 // True when the declared parameter crosses the boundary as a pointer: a string or an array as
-// its data, a handle as itself.
+// its data, a handle as itself, an external struct, nullable or not, as its address.
 passesPointer(Type declared) -> bool {
     return primitives.stringOf(declared) != null || primitives.arrayOf(declared) != null
-        || primitives.externalOf(declared) != null;
+        || primitives.externalOf(declared) != null
+        || cstruct.externalStructOf(declared) != null;
 }
 
-// A string or array argument crosses the boundary as its data pointer, and the null of a nullable
-// one as the null pointer; everything else passes as its machine value.
+// The key a call's C copy of the argument at 'position' is stored under. Reserving the copies at
+// entry and filling them at the call both use it.
+public copyKey(EirForeignCall call, long position) -> string {
+    return "{call.arguments[position]}.{position}";
+}
+
+// Reserves, at entry, the storage each external struct argument of a call is copied into, so the
+// copy is ready at the call.
+public reserveCallCopies(ModuleEmitter emitter, EmissionFrame frame, EirForeignCall call) {
+    for (long i = 0; i < call.arguments.length; i++) {
+        let structType = cstruct.externalStructOf(call.parameterTypes[i]);
+        if (call.outFlags[i] || structType == null) {
+            continue;
+        }
+        frame.defineCallCopy(copyKey(call, i),
+            memory.buildAlloca(emitter.builder, emitter.mapType(structType), "c.struct"));
+    }
+}
+
+// The address C receives for an external struct argument. A nullable struct passes null when it is
+// absent, and its payload's address otherwise.
+cStructArgument(ModuleEmitter emitter, EmissionFrame frame, string key, Value address,
+                Type declared) -> Value {
+    let structType = cstruct.externalStructOf(declared);
+    if (structType == null) {
+        panic("Internal: the argument '{key}' is not an external struct");
+    }
+    if (!primitives.isOptionalType(declared)) {
+        return cStructAddress(emitter, frame, key, address, structType);
+    }
+    let builder = emitter.builder;
+    let shape = emitter.mapType(declared);
+    Value present = memory.buildLoad(builder, emitter.context.int1Type(),
+        memory.buildStructGEP(builder, shape, address, 0, "present.address"), "present");
+    Value payload = memory.buildStructGEP(builder, shape, address, 1, "payload.address");
+    Value pointer = cStructAddress(emitter, frame, key, payload, structType);
+    return instructions.buildSelect(builder, present, pointer, emitter.runtime.nullPointer(),
+        "c.argument");
+}
+
+// The address of the C copy of a struct argument, filled from the argument's storage for this call,
+// so a C write reaches the copy and never the caller's value. A text field holds the pointer to its
+// bytes in the copy.
+cStructAddress(ModuleEmitter emitter, EmissionFrame frame, string key, Value address,
+               StructType structType) -> Value {
+    let copy = frame.callCopy(key);
+    if (copy == null) {
+        panic("Internal: no storage was reserved for the C copy of the argument '{key}'");
+    }
+    copyForC(emitter, address, copy, structType);
+    return copy;
+}
+
+// Copies each field of a struct into the C layout of the same type. A text field is copied as the
+// pointer to its bytes, which is null for an absent 'string?'; a struct nested by value is copied
+// field by field, and every other field is copied as its value.
+copyForC(ModuleEmitter emitter, Value source, Value destination, StructType structType) {
+    let builder = emitter.builder;
+    let shape = emitter.mapType(structType);
+    let fields = structType.fields();
+    for (long i = 0; i < fields.length(); i++) {
+        Type fieldType = fields.get(i).type();
+        Value from = memory.buildStructGEP(builder, shape, source, i as uint, "");
+        Value to = memory.buildStructGEP(builder, shape, destination, i as uint, "");
+        if (fieldType is StructType && fieldType.isExternal()) {
+            copyForC(emitter, from, to, fieldType);
+        } else if (convert.isTextType(fieldType)) {
+            Value text = memory.buildLoad(builder, emitter.context.pointerType(), from, "text");
+            Value data = dataOrNull(emitter, text, fieldType is OptionalType);
+            memory.buildStore(builder, data, to);
+        } else {
+            memory.buildStore(builder, memory.buildLoad(builder, emitter.mapType(fieldType), from, ""),
+                to);
+        }
+    }
+}
+
+// A string or array argument crosses the boundary as its data pointer, and everything else passes
+// as its machine value.
 marshalled(ModuleEmitter emitter, Value value, Type declared) -> Value {
     if (primitives.stringOf(declared) == null && primitives.arrayOf(declared) == null) {
         return value;
     }
+    return dataOrNull(emitter, value, primitives.isOptionalType(declared));
+}
+
+// The pointer to the data of a string or an array, which is the null pointer when 'optional' and
+// the value is absent.
+dataOrNull(ModuleEmitter emitter, Value value, bool optional) -> Value {
     let data = emitter.runtime.payloadData(value);
-    if (!primitives.isOptionalType(declared)) {
+    if (!optional) {
         return data;
     }
     let nullPointer = emitter.runtime.nullPointer();
-    return instructions.buildSelect(emitter.builder,
-        instructions.buildICmpEQ(emitter.builder, value, nullPointer, ""), nullPointer, data, "");
+    let absent = instructions.buildICmpEQ(emitter.builder, value, nullPointer, "absent");
+    return instructions.buildSelect(emitter.builder, absent, nullPointer, data, "data");
 }
 
 // True when the declared result is a string or string?, which is returned as a C pointer and lifts
