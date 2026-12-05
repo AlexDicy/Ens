@@ -47,6 +47,7 @@ import model.narrow;
 import NarrowingPath from model.narrow;
 import model.hierarchy;
 import NarrowingEnd from model.narrow;
+import JoinWording from model.narrow;
 import NarrowingEndKind from model.narrow;
 import model.typemembers;
 import model.types;
@@ -739,6 +740,10 @@ public widenedReadHint(BodyChecker checker, Expression object, string member) ->
     string stored = storedClause(checker, widening, place);
     string example = typeTestExample(checker, object, tested);
     string note = diagnostics.carriedNote(widening.at(), "'{widening.place()}' is assigned here");
+    let other = widening.alongsideWrite();
+    if (other != null && !widening.afterTestInCondition() && !inLoop) {
+        note += diagnostics.carriedNote(other.at(), "'{other.place()}' is assigned here");
+    }
     if (widening.afterTestInCondition()) {
         string reason = "'{widening.place()}' is assigned{stored} in the condition after the test, so "
             + "'{place}' may be any {wider} here.{note}";
@@ -754,13 +759,35 @@ public widenedReadHint(BodyChecker checker, Expression object, string member) ->
         return "'{place}' is {held} when the loop starts, but the loop assigns {assigned}, so {outcome} any "
             + "{wider} on a later pass.{note} Test '{place}' inside the loop, as in {example}.";
     }
-    string reason = "'{widening.place()}' is assigned{stored} {widening.joinedIn()}, so '{place}' may be any "
-        + "{wider} here.{note}";
+    string reason = "{assignedInJoin(checker, widening, place)}, so '{place}' may be any {wider} here.{note}";
     let update = enclosingUpdate(object, widening.at());
     if (update != null) {
         return "{reason} {updateTestAdvice(checker, object, member, update, tested)}";
     }
     return "{reason} Test '{place}' after the {widening.joinedStatement()}, as in {example}.";
+}
+
+// Where the write 'end' of the place spelled 'place' is, and the write in another branch that ended the same
+// proof where there is one, as in "'s' is assigned a 'Square' in one branch of the 'if' statement" and
+// "'s' is assigned a 'Square' in the first branch and a 'Triangle' in the second branch of the 'if' statement".
+assignedInJoin(BodyChecker checker, NarrowingEnd end, string place) -> string {
+    string stored = storedClause(checker, end, place);
+    let other = end.alongsideWrite();
+    let wording = end.joinWording()?.pair();
+    if (other == null || wording == null) {
+        return "'{end.place()}' is assigned{stored} {end.joinedIn()}";
+    }
+    string otherStored = storedClause(checker, other, place);
+    if (end.place() != other.place()) {
+        return "'{end.place()}' is assigned{stored} {wording.first()} and '{other.place()}' is assigned"
+            + "{otherStored} {wording.second()}";
+    }
+    if (stored == otherStored) {
+        return "'{end.place()}' is assigned{stored} {wording.both()}";
+    }
+    string first = stored.isEmpty() ? " a value" : stored;
+    string second = otherStored.isEmpty() ? " another value" : otherStored;
+    return "'{end.place()}' is assigned{first} {wording.first()} and{second} {wording.second()}";
 }
 
 // The type the write 'end' stores, as in " a 'Square'", where it writes the place spelled 'place', the type
@@ -1033,8 +1060,7 @@ public captureConditionBranch(BodyChecker checker, List<NarrowingFact> facts) ->
 // Ends the branches of the innermost statement being analyzed, written at 'at', and installs what holds
 // after it, as applyNarrowingJoin does, where 'survivors' are the ends of those of its branches that fall
 // through. A place a branch did not change holds at its end what it held where the branches started.
-public joinBranchChanges(BodyChecker checker, List<BranchChanges> survivors, Span at, string statement,
-                         string branch) {
+public joinBranchChanges(BodyChecker checker, List<BranchChanges> survivors, Span at, JoinWording wording) {
     checker.narrowing().endBranches();
     let places = new Set<NarrowingPath>();
     for (let survivor in survivors) {
@@ -1055,7 +1081,7 @@ public joinBranchChanges(BodyChecker checker, List<BranchChanges> survivors, Spa
     for (let survivor in survivors) {
         held.push(survivor.held);
     }
-    applyNarrowingJoin(checker, entry, held, at, statement, branch);
+    applyNarrowingJoin(checker, entry, held, at, wording);
     if (survivors.length() == 1) {
         keepEnds(checker, entry, held.get(0));
     }
@@ -1193,14 +1219,14 @@ pathRootInScope(BodyChecker checker, NarrowingPath path) -> bool {
 }
 
 // Installs what holds where 'survivors', the branches that fall through of the statement written at 'at',
-// meet, after they start from 'entry'. 'statement' and 'branch' name where a write that drops a proof is,
-// as in "'if' statement" and "in one branch of the 'if' statement".
+// meet, after they start from 'entry'. 'wording' names where a write that drops a proof is, as in "'if'
+// statement" and "in one branch of the 'if' statement".
 public applyNarrowingJoin(BodyChecker checker, BranchNarrowings entry, List<BranchNarrowings> survivors,
-                          Span at, string statement, string branch) {
+                          Span at, JoinWording wording) {
     let proven = new Map<NarrowingPath, Type>();
     addProofs(proven, entry.proofs);
     addFirstPassProofs(proven, entry, at);
-    joinNarrowings(checker, proven, entry.proofs, survivors, at, statement, branch);
+    joinNarrowings(checker, proven, entry.proofs, survivors, at, wording);
 }
 
 // Installs the intersection of the surviving branches as applyNarrowingJoin does, where 'proven' holds each
@@ -1208,7 +1234,7 @@ public applyNarrowingJoin(BodyChecker checker, BranchNarrowings entry, List<Bran
 // those are the proofs that held where they start, and for the ways out of a loop also those made since.
 // The branches meet after 'at'.
 joinNarrowings(BodyChecker checker, Map<NarrowingPath, Type> proven, Map<NarrowingPath, Type> held,
-               List<BranchNarrowings> survivors, Span at, string statement, string branch) {
+               List<BranchNarrowings> survivors, Span at, JoinWording wording) {
     if (survivors.length() == 0) {
         return;
     }
@@ -1218,9 +1244,10 @@ joinNarrowings(BodyChecker checker, Map<NarrowingPath, Type> proven, Map<Narrowi
         if (provenType == null || joined.get(key) != null || !pathRootInScope(checker, key)) {
             continue;
         }
-        let ended = droppedEnd(survivors, key, provenType, at);
-        if (ended != null) {
-            checker.narrowing().endProof(key, ended.throughJoin(statement, branch).narrowedFrom(provenType));
+        let dropping = droppedEnds(survivors, key, provenType, at);
+        if (!dropping.isEmpty()) {
+            let ended = dropping.get(0).throughBranches(wording, otherWrite(dropping, at));
+            checker.narrowing().endProof(key, ended.narrowedFrom(provenType));
         } else {
             checker.narrowing().clearPath(key);
         }
@@ -1237,15 +1264,16 @@ joinNarrowings(BodyChecker checker, Map<NarrowingPath, Type> proven, Map<Narrowi
             checker.narrowing().clearPath(key);
             checker.narrowing().narrow(key, joinedType);
         }
-        let write = joinedWrite(survivors, key, joinedType, before, at);
-        if (write == null) {
+        let writing = joinedWrites(survivors, key, joinedType, before, at);
+        if (writing.isEmpty()) {
             continue;
         }
+        let write = writing.get(0);
         if (!writtenIn(write, at)) {
             checker.narrowing().noteWrite(key, write);
             continue;
         }
-        let joinedEnd = write.throughJoin(statement, branch);
+        let joinedEnd = write.throughBranches(wording, otherWrite(writing, at));
         if (before != null && before != joinedType
                 && convert.isAssignableStrict(joinedType, before)) {
             joinedEnd = joinedEnd.narrowedFrom(before);
@@ -1254,11 +1282,13 @@ joinNarrowings(BodyChecker checker, Map<NarrowingPath, Type> proven, Map<Narrowi
     }
 }
 
-// The write that dropped the proof 'dropped' of 'path', which held before the branches end and holds where
-// they meet no more: the write that ended it in the first branch that holds no proof of it, before one that
-// the start of a loop around 'at' recorded, or else the write in the first branch that left a proof of a type
-// 'dropped' does not hold. Null where no write did.
-droppedEnd(List<BranchNarrowings> survivors, NarrowingPath path, Type dropped, Span at) -> NarrowingEnd? {
+// The writes that dropped the proof 'dropped' of 'path', which held before the branches end and holds where
+// they meet no more, one for each branch, in order: those that ended it in a branch that holds no proof of
+// it, before one that the start of a loop around 'at' recorded, or else those in a branch that left a proof
+// of a type 'dropped' does not hold. Empty where no write did.
+droppedEnds(List<BranchNarrowings> survivors, NarrowingPath path, Type dropped, Span at)
+            -> List<NarrowingEnd> {
+    let found = new List<NarrowingEnd>();
     NarrowingEnd? started = null;
     for (let survivor in survivors) {
         let ended = survivor.ends.get(path);
@@ -1266,33 +1296,52 @@ droppedEnd(List<BranchNarrowings> survivors, NarrowingPath path, Type dropped, S
             continue;
         }
         if (firstPassProof(ended, at) == null) {
-            return ended;
+            found.push(ended);
+        } else {
+            started = started ?? ended;
         }
-        started = started ?? ended;
+    }
+    if (!found.isEmpty()) {
+        return found;
     }
     if (started != null) {
-        return started;
+        found.push(started);
+        return found;
     }
     for (let survivor in survivors) {
         let proven = survivor.proofs.get(path);
         let write = survivor.writes.get(path);
         if (proven != null && write != null && writtenIn(write, at)
                 && !convert.isAssignableStrict(dropped, proven)) {
+            found.push(write);
+        }
+    }
+    return found;
+}
+
+// The first of 'writes' after the first that is written in the statement at 'at', and not before it, or
+// null where there is none.
+otherWrite(List<NarrowingEnd> writes, Span at) -> NarrowingEnd? {
+    for (long i = 1; i < writes.length(); i++) {
+        let write = writes.get(i);
+        if (writtenIn(write, at) && firstPassProof(write, at) == null) {
             return write;
         }
     }
     return null;
 }
 
-// The write that left the proof 'joined' of 'path' where branches meet, after the proof 'before' held: the
-// first branch's write that left that proof itself, or else the first that left a proof wider than
-// 'before' or not related to it, or else the first that left a proof at all, each before one that the start
-// of a loop around 'at' recorded or one before 'at' that a test narrowed. Null where no write left one.
-joinedWrite(List<BranchNarrowings> survivors, NarrowingPath path, Type joined, Type? before, Span at)
-            -> NarrowingEnd? {
-    NarrowingEnd? widening = null;
-    NarrowingEnd? first = null;
-    NarrowingEnd? outside = null;
+// The writes that left the proof 'joined' of 'path' where branches meet, after the proof 'before' held,
+// one for each branch, in order: those that left that proof itself, or else those that left a proof wider
+// than 'before' or not related to it, or else those that left a proof at all, each before the first that
+// the start of a loop around 'at' recorded or one before 'at' that a test narrowed. Empty where no write
+// left one.
+joinedWrites(List<BranchNarrowings> survivors, NarrowingPath path, Type joined, Type? before, Span at)
+             -> List<NarrowingEnd> {
+    let exact = new List<NarrowingEnd>();
+    let widening = new List<NarrowingEnd>();
+    let any = new List<NarrowingEnd>();
+    let outside = new List<NarrowingEnd>();
     for (let survivor in survivors) {
         let write = survivor.writes.get(path);
         let proven = survivor.proofs.get(path);
@@ -1300,18 +1349,23 @@ joinedWrite(List<BranchNarrowings> survivors, NarrowingPath path, Type joined, T
             continue;
         }
         if (firstPassProof(write, at) != null || !writtenIn(write, at)) {
-            outside = outside ?? write;
-            continue;
+            outside.push(write);
+        } else if (proven == joined) {
+            exact.push(write);
+        } else {
+            if (before == null || !convert.isAssignableStrict(before, proven)) {
+                widening.push(write);
+            }
+            any.push(write);
         }
-        if (proven == joined) {
-            return write;
-        }
-        if (before == null || !convert.isAssignableStrict(before, proven)) {
-            widening = widening ?? write;
-        }
-        first = first ?? write;
     }
-    return widening ?? first ?? outside;
+    if (!exact.isEmpty()) {
+        return exact;
+    }
+    if (!widening.isEmpty()) {
+        return widening;
+    }
+    return any.isEmpty() ? outside : any;
 }
 
 // The branches of a '?:' analyzed so far, each from what holds where they start: their values, and what
@@ -1350,7 +1404,7 @@ public joinBranches(BodyChecker checker, TernaryBranches? branches) {
             survivors.push(branches.ends.get(i));
         }
     }
-    joinBranchChanges(checker, survivors, branches.at, "'?:'", "in one branch of the '?:'");
+    joinBranchChanges(checker, survivors, branches.at, narrow.twoBranchWording("'?:'"));
 }
 
 // Analyzes a '?:' branch under the facts the condition proves there. 'target' is the type the branch is
@@ -1408,7 +1462,7 @@ public analyzeRightOperand(BodyChecker checker, BinaryExpressionNode node, bool 
     survivors.push(ran);
     survivors.push(new BranchChanges(new Set<NarrowingPath>(), emptyNarrowings()));
     string operator = "'{node.operator().text()}'";
-    joinBranchChanges(checker, survivors, node.span(), operator, "on the right of {operator}");
+    joinBranchChanges(checker, survivors, node.span(), narrow.singleWording(operator, "on the right of {operator}"));
     return analyzed;
 }
 
@@ -1863,8 +1917,8 @@ public joinPassEnds(BodyChecker checker, Span update) {
     for (let reached in ends) {
         addFirstPassProofs(proven, reached, update);
     }
-    joinNarrowings(checker, proven, held, ends, update, "'for' loop's body",
-        "before 'continue', and the update runs after each 'continue'");
+    joinNarrowings(checker, proven, held, ends, update, narrow.singleWording("'for' loop's body",
+        "before 'continue', and the update runs after each 'continue'"));
 }
 
 // Records what holds after the update of the 'for' loop being walked as the back edge of the pass, where
@@ -2227,7 +2281,8 @@ public leaveLoop(BodyChecker checker, SyntaxNode loop, LoopFlow flow) {
         for (let reached in leaving) {
             addFirstPassProofs(proven, reached, loop.span());
         }
-        joinNarrowings(checker, proven, held, leaving, loop.span(), statement, "in the {statement}");
+        joinNarrowings(checker, proven, held, leaving, loop.span(),
+            narrow.singleWording(statement, "in the {statement}"));
     }
     markLoopEnds(checker, loop);
 }
