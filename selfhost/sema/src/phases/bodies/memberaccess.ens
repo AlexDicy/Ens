@@ -9,6 +9,12 @@ import SuperExpressionNode from @ens.frontend.syntax.generated.nodes;
 import SafeMemberExpressionNode from @ens.frontend.syntax.generated.nodes;
 import SubscriptExpressionNode from @ens.frontend.syntax.generated.nodes;
 import SafeSubscriptExpressionNode from @ens.frontend.syntax.generated.nodes;
+import PrefixExpressionNode from @ens.frontend.syntax.generated.nodes;
+import LiteralExpressionNode from @ens.frontend.syntax.generated.nodes;
+import SyntaxKind from @ens.frontend.syntax.generated.kind;
+import model.literalvalues;
+import TernaryExpressionNode from @ens.frontend.syntax.generated.nodes;
+import SwitchExpressionNode from @ens.frontend.syntax.generated.nodes;
 import Span from @ens.frontend.support.source;
 import ModuleContext from context;
 import FunctionEntry from context;
@@ -17,6 +23,7 @@ import model.convert;
 import phases.members;
 import phases.bodies.operators;
 import phases.bodies.nullguidance;
+import phases.bodies.mutation;
 import phases.bodies.wording;
 import phases.bodies.voidcalls;
 import phases.bodies.narrowing;
@@ -36,6 +43,7 @@ import ErrorType from model.types;
 import StringType from model.types;
 import OptionalType from model.types;
 import ArrayType from model.types;
+import FixedArrayType from model.types;
 import FunctionType from model.types;
 import PrimitiveKind from model.types;
 import DeclaredType from model.types;
@@ -186,7 +194,7 @@ public methodCallText(string head, List<Method> candidates) -> string {
 }
 
 public analyzeSubscript(BodyChecker checker, SubscriptExpressionNode node) -> Type {
-    Type objectType = checker.analyzeExpression(node.object());
+    Type objectType = analyzeSubscriptObject(checker, node.object());
     let outerDeferred = checker.targets().deferredFixes();
     checker.targets().setDeferredFixes(null);
     Type indexType = checker.analyzeExpression(node.index());
@@ -204,8 +212,48 @@ public analyzeSubscript(BodyChecker checker, SubscriptExpressionNode node) -> Ty
         checkIndexIsInteger(checker, indexType, node.index());
         return objectType.element();
     }
+    if (objectType is FixedArrayType) {
+        checkIndexIsInteger(checker, indexType, node.index());
+        checkFixedArrayIndex(checker, node, objectType);
+        return objectType.element();
+    }
     checker.reporter().report(notArrayRefusal(checker, node.object(), objectType), node.span());
     return checker.store().errorType();
+}
+
+// The object of a subscript. A fixed-size array field can only be used this way, so a field read
+// that is the object of a subscript is allowed to name one.
+analyzeSubscriptObject(BodyChecker checker, Expression object) -> Type {
+    if (!(object is MemberExpressionNode)) {
+        return checker.analyzeExpression(object);
+    }
+    Type analyzed = analyzeMemberValue(checker, object, MemberPosition.Read, null, true);
+    checker.result().setType(object.green(), analyzed);
+    return analyzed;
+}
+
+// Refuses an index written as a number that no element of the fixed-size array has.
+checkFixedArrayIndex(BodyChecker checker, SubscriptExpressionNode node, FixedArrayType arrayType) {
+    let written = syntax.unwrapParentheses(node.index());
+    bool negative = false;
+    if (written is PrefixExpressionNode && written.operator().kind() == SyntaxKind.Minus) {
+        negative = true;
+        written = syntax.unwrapParentheses(written.operand());
+    }
+    if (!(written is LiteralExpressionNode)
+            || (written.value().kind() != SyntaxKind.IntLiteral
+                && written.value().kind() != SyntaxKind.LongLiteral)) {
+        return;
+    }
+    let magnitude = literalvalues.integerMagnitude(written.value().text());
+    if (magnitude != null && !negative && magnitude < arrayType.length() as ulong) {
+        return;
+    }
+    string index = (negative ? "-" : "") + written.value().text();
+    string array = wording.sideNamed(node.object(), "the fixed-size array");
+    checker.reporter().report("The index {index} is outside {array}, which has "
+        + "{arrayType.length()} elements numbered 0 to {arrayType.length() - 1}. Change "
+        + "'{index}' to a number in that range.", node.index().span());
 }
 
 // The refusal of '[...]' after 'object', whose type is not an array.
@@ -634,12 +682,99 @@ public checkConstructorAccess(BodyChecker checker, Type ownerType, Method chosen
     }
 }
 
+// The refusal of a 'mutating' method called on the struct that a '?.' read of a name gives, as in
+// 'holder?.plain.bump()'. The call changes a copy, so the fix writes the read without '?.'. Null where
+// the receiver has another form, where a branch proves the read null, or where the read is too long
+// to name.
+copiedCallRefusal(BodyChecker checker, Expression object, Type objectType, Type core, string name,
+                  MemberPosition position) -> string? {
+    if (position != MemberPosition.Covered || wording.optionalLevels(objectType) != 1) {
+        return null;
+    }
+    if (!isMutatingCall(checker, core, name)) {
+        return null;
+    }
+    if (!(object is SafeMemberExpressionNode)) {
+        return null;
+    }
+    let guard = object.object();
+    if (!(guard is IdentifierExpressionNode)) {
+        return null;
+    }
+    let spelledRead = wording.shortSpelling(object);
+    if (spelledRead == null || narrowing.nullBranchOf(checker, object) != null) {
+        return null;
+    }
+    string guardName = guard.name().text();
+    string member = object.member().text();
+    return "Cannot call '{name}' on '{spelledRead}': a '?.' gives a copy, so changes to it would be "
+        + "lost. Check '{guardName}' for null first ('if ({guardName} != null)') and write "
+        + "'{guardName}.{member}'.";
+}
+
+// Whether a call of 'name' on 'core' is a call of a 'mutating' method of a struct value.
+isMutatingCall(BodyChecker checker, Type core, string name) -> bool {
+    switch (lookupMember(checker, core, name)) {
+        is MethodMember found -> {
+            return namesMutatingStructMethod(core, found.candidates);
+        },
+        default -> {
+            return false;
+        },
+    }
+}
+
+// The read of an optional value as its message names it: '?:' for a join, 'switch' for a switch,
+// and '?.' otherwise.
+readForm(Expression object) -> string {
+    switch (syntax.unwrapParentheses(object)) {
+        is TernaryExpressionNode ignored -> {
+            return "'?:'";
+        },
+        is SwitchExpressionNode ignored -> {
+            return "switch";
+        },
+        default -> {
+            return "'?.'";
+        },
+    }
+}
+
+// Why a change to the struct value read through 'form' is lost, or null where a '??' fallback can
+// hold it. 'form' is the read as written: '?.', '?:' or a switch. A class or an array changes through
+// the reference it carries, which a fallback supplies as well as any other value, so it keeps it.
+fallbackRefusal(BodyChecker checker, Type core, string name, MemberPosition position, string form)
+        -> string? {
+    if (!mutation.changesWithItsValue(core)) {
+        return null;
+    }
+    if (position == MemberPosition.Write) {
+        return "A {form} gives a copy, so a write to it would be lost.";
+    }
+    if (position != MemberPosition.Covered) {
+        return null;
+    }
+    switch (lookupMember(checker, core, name)) {
+        is MethodMember found -> {
+            if (!namesMutatingStructMethod(core, found.candidates)) {
+                return null;
+            }
+            return "'{name}' is 'mutating', which marks a method that changes the struct it is called "
+                + "on. A {form} gives a copy, so changes to it would be lost.";
+        },
+        default -> {
+            return null;
+        },
+    }
+}
+
 // A covered access reports no method here. A call is covered because it takes the method
 // this resolves to from the side table this sets. 'writtenMember' names the member a write sets
-// on the field this reads, as 'left' in 'this.pair.left = ...'.
+// on the field this reads, as 'left' in 'this.pair.left = ...'. 'indexed' is true where the
+// access is the object of a subscript, the one place a fixed-size array field can be named.
 public analyzeMemberValue(BodyChecker checker, MemberExpressionNode node,
-                          MemberPosition position = MemberPosition.Read, string? writtenMember = null)
-        -> Type {
+                          MemberPosition position = MemberPosition.Read, string? writtenMember = null,
+                          bool indexed = false) -> Type {
     let object = node.object();
     string name = node.member().text();
     let wanted = checker.targets().functionTargetOf(node.green());
@@ -696,9 +831,20 @@ public analyzeMemberValue(BodyChecker checker, MemberExpressionNode node,
                 node.span());
             return checker.store().errorType();
         }
+        Type unwrappedCore = memberReceiverCore(checker, unwrapped, name);
+        let copied = copiedCallRefusal(checker, object, objectType, unwrappedCore, name, position);
+        if (copied != null) {
+            checker.reporter().report(copied, node.span());
+            return checker.store().errorType();
+        }
+        let inLambda = nullguidance.lambdaReadRefusal(checker, object, objectType, use);
+        if (inLambda != null) {
+            checker.reporter().report(inLambda, node.span());
+            return checker.store().errorType();
+        }
         checker.reporter().report(nullguidance.maybeNullRefusal(checker, "Cannot {use} a member of "
-            + checker.names().quoted(objectType), nullguidance.NullJoin.Because, object, objectType, use),
-            node.span());
+            + checker.names().quoted(objectType), nullguidance.NullJoin.Because, object, objectType, use,
+            fallbackRefusal(checker, unwrappedCore, name, position, readForm(object))), node.span());
         return checker.store().errorType();
     }
     Type core = memberReceiverCore(checker, objectType, name);
@@ -766,6 +912,22 @@ public analyzeMemberValue(BodyChecker checker, MemberExpressionNode node,
                     feeding = thisuses.feedingWriteOf(checker, node);
                 }
                 checker.assignment().checkThisFieldUse(use, feeding);
+            }
+            if (found.field.type() is FixedArrayType) {
+                if (indexed) {
+                    return found.field.type();
+                }
+                string element = "Write '[0]' after '{name}' to use its first element";
+                let spelled = wording.shortSpelling(node);
+                if (spelled != null) {
+                    element = "Write '{spelled}[0]' to use its first element";
+                }
+                checker.reporter().report("Cannot use field '{name}' of "
+                    + "{checker.names().quoted(core)} as a whole, because it is a fixed-size array "
+                    + "and only one element of it can be used at a time. {element}, or pass "
+                    + "{checker.names().quoted(core)} to a C function that reads or fills '{name}'.",
+                    node.member().span());
+                return checker.store().errorType();
             }
             return narrowing.narrowedFieldType(checker, node, found.field.type());
         },
@@ -1220,6 +1382,13 @@ analyzeNamespaceMemberValue(BodyChecker checker, MemberExpressionNode node, Name
     Span memberSpan = node.member().span();
     let found = checker.store().findDeclared(module.targetModulePath(), name);
     if (found == null) {
+        if (wanted != null && wanted.isExternal()) {
+            Signature? named = namespaceExternalFunction(checker, module, name, wanted);
+            if (named != null) {
+                checker.result().setCallable(node.green(), named);
+                return wanted;
+            }
+        }
         reportNamespaceMember(checker, module, head, name, memberSpan, wanted, declared);
         return checker.store().errorType();
     }
@@ -1268,6 +1437,30 @@ public reachableFunctionSignatures(BodyChecker checker, string targetPath, strin
         }
     }
     return found;
+}
+
+// The function of a module, reachable from this file, that a module-qualified name converts to where
+// an 'external' function type is expected, or null when none has exactly that type.
+namespaceExternalFunction(BodyChecker checker, NamespaceName module, string name,
+                          FunctionType wanted) -> Signature? {
+    let target = checker.contextsByPath().get(module.targetModulePath());
+    if (target == null) {
+        return null;
+    }
+    let entries = target.functions().entriesNamed(name);
+    if (entries == null) {
+        return null;
+    }
+    string targetPath = target.module().canonicalPath();
+    string targetPackagePrefix = target.module().packagePrefix();
+    let reachable = new List<FunctionEntry>();
+    for (let entry in entries) {
+        if (types.isVisibleFrom(entry.visibility(), targetPath, targetPackagePrefix,
+                checker.modulePath(), checker.packagePrefix())) {
+            reachable.push(entry);
+        }
+    }
+    return identifiers.externalFunctionOf(reachable, wanted);
 }
 
 // Reports a module's function written where a value belongs, or refuses the ones this file

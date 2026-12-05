@@ -9,6 +9,8 @@ import Type as TypeNode from @ens.frontend.syntax.generated.nodes;
 import NamedTypeNode from @ens.frontend.syntax.generated.nodes;
 import TypeArgumentListNode from @ens.frontend.syntax.generated.nodes;
 import ArrayTypeNode from @ens.frontend.syntax.generated.nodes;
+import FixedArrayTypeNode from @ens.frontend.syntax.generated.nodes;
+import model.literalvalues;
 import OptionalTypeNode from @ens.frontend.syntax.generated.nodes;
 import FunctionTypeNode from @ens.frontend.syntax.generated.nodes;
 import ParenthesizedTypeNode from @ens.frontend.syntax.generated.nodes;
@@ -312,6 +314,254 @@ public class TypeResolver {
         return resolved;
     }
 
+    // Resolves the type of a field. Only a field of an external struct may be a fixed-size array,
+    // which C lays out inline, so its length is read here; every other place refuses the array.
+    public resolveFieldType(TypeNode reference, string name, bool inExternalStruct) -> Type {
+        if (!inExternalStruct) {
+            return this.resolveVariableType(reference, name, true);
+        }
+        return this.resolveInlineArray(reference);
+    }
+
+    // The type of a class or struct field, or of a local, named 'name'. A fixed-size array there is
+    // refused with the declaration to write instead, since Ens manages such an array only as a
+    // value made by 'new'. Every other reference goes through resolveType.
+    public resolveVariableType(TypeNode reference, string name, bool isField) -> Type {
+        switch (reference) {
+            is FixedArrayTypeNode fixed -> {
+                return this.refuseVariableArray(fixed, name, isField, false);
+            },
+            is OptionalTypeNode optional -> {
+                switch (optional.inner()) {
+                    is FixedArrayTypeNode fixed -> {
+                        return this.refuseVariableArray(fixed, name, isField, true);
+                    },
+                    default -> {
+                    },
+                }
+            },
+            default -> {
+            },
+        }
+        return this.resolveType(reference);
+    }
+
+    refuseVariableArray(FixedArrayTypeNode fixed, string name, bool isField, bool nullable) -> Type {
+        Type element = this.resolveType(this.innermostElement(fixed));
+        if (element is ErrorType) {
+            this.semaResult.setType(fixed.green(), this.store.errorType());
+            return this.store.errorType();
+        }
+        if (types.isVoidType(element)) {
+            this.report("'void' means no value, so it cannot be an array element type.",
+                fixed.span());
+            return this.store.errorType();
+        }
+        string elementName = typenames.display(element);
+        string written = this.arraySpelling(fixed, elementName, false);
+        if (!this.reportFixedLengths(fixed)) {
+            this.report("'{written}' is a fixed-size array. C lays such an array out inline, so only a "
+                + "field of an 'external struct' can have one.", fixed.span());
+            this.semaResult.setType(fixed.green(), this.store.errorType());
+            return this.store.errorType();
+        }
+        // A new array starts every slot at the element's zero value. A reference element has none,
+        // so its managed element is nullable.
+        string managedElement = convert.isDefaultable(element) ? elementName : elementName + "?";
+        string optionalMark = nullable ? "?" : "";
+        string value = nullable ? "null" : this.newArray(fixed, managedElement);
+        string declaration = this.arraySpelling(fixed, managedElement, true) + optionalMark + " "
+            + name + " = " + value;
+        if (isField) {
+            this.report("'{written}' is a fixed-size array. C lays such an array out inline, so only a "
+                + "field of an 'external struct' can have one. Write '{declaration}' for an array that "
+                + "Ens manages, or move the field into an 'external struct'.", fixed.span());
+        } else {
+            this.report("'{written}' is a fixed-size array. C lays such an array out inline, so only a "
+                + "field of an 'external struct' can have one. Write '{declaration}' for an array that "
+                + "Ens manages.", fixed.span());
+        }
+        this.semaResult.setType(fixed.green(), this.store.errorType());
+        return this.store.errorType();
+    }
+
+    // The element type at the innermost level of a fixed-size array: 'ulong' for 'ulong[2][16]' and
+    // for 'ulong[2]?[16]'.
+    innermostElement(TypeNode reference) -> TypeNode {
+        switch (reference) {
+            is FixedArrayTypeNode fixed -> {
+                return this.innermostElement(fixed.element());
+            },
+            is OptionalTypeNode optional -> {
+                if (optional.inner() is FixedArrayTypeNode) {
+                    return this.innermostElement(optional.inner());
+                }
+            },
+            default -> {
+            },
+        }
+        return reference;
+    }
+
+    // A fixed-size array over 'base', with its lengths as written ('ulong[2][16]') or as Ens
+    // manages it ('ulong[][]'). A nullable array inside it puts its '?' at its own level, as in
+    // 'ulong[]?[]'.
+    arraySpelling(TypeNode reference, string base, bool managed) -> string {
+        switch (reference) {
+            is FixedArrayTypeNode fixed -> {
+                string bracket = managed ? "[]" : "[" + fixed.length().text() + "]";
+                return this.arraySpelling(fixed.element(), base, managed) + bracket;
+            },
+            is OptionalTypeNode optional -> {
+                if (optional.inner() is FixedArrayTypeNode) {
+                    return this.arraySpelling(optional.inner(), base, managed) + "?";
+                }
+            },
+            default -> {
+            },
+        }
+        return base;
+    }
+
+    // The 'new' expression that allocates a fixed-size array as Ens manages it: 'new ulong[16][2]'
+    // for 'ulong[2][16]', and 'new ulong[]?[16]' for 'ulong[2]?[16]'.
+    newArray(TypeNode reference, string base) -> string {
+        return "new " + this.allocatedElement(reference, base) + this.allocationLengths(reference);
+    }
+
+    // The lengths of a 'new' allocation, outermost first: '[16][2]' for 'ulong[2][16]'. A nullable
+    // array ends them, because its slots start as null and hold no length of their own.
+    allocationLengths(TypeNode reference) -> string {
+        switch (reference) {
+            is FixedArrayTypeNode fixed -> {
+                return "[" + fixed.length().text() + "]" + this.allocationLengths(fixed.element());
+            },
+            default -> {
+            },
+        }
+        return "";
+    }
+
+    // The element type a 'new' allocation names: 'ulong' for 'ulong[2][16]', and 'ulong[]?' for
+    // 'ulong[2]?[16]'.
+    allocatedElement(TypeNode reference, string base) -> string {
+        switch (reference) {
+            is FixedArrayTypeNode fixed -> {
+                return this.allocatedElement(fixed.element(), base);
+            },
+            is OptionalTypeNode optional -> {
+                if (optional.inner() is FixedArrayTypeNode) {
+                    return this.arraySpelling(optional, base, true);
+                }
+            },
+            default -> {
+            },
+        }
+        return base;
+    }
+
+    // The type of a value C lays out inline: a fixed-size array, which may hold another, and which
+    // may not be nullable. Every other reference goes through resolveType.
+    resolveInlineArray(TypeNode reference) -> Type {
+        switch (reference) {
+            is FixedArrayTypeNode fixed -> {
+                Type resolved = this.resolveFixedArray(fixed);
+                this.semaResult.setType(reference.green(), resolved);
+                return resolved;
+            },
+            is OptionalTypeNode optional -> {
+                let inner = optional.inner();
+                if (inner is FixedArrayTypeNode) {
+                    Type nonNull = this.resolveInlineArray(inner);
+                    if (!(nonNull is ErrorType)) {
+                        string spelled = typenames.display(nonNull);
+                        this.report("'{spelled}?' is a fixed-size array, which cannot be nullable, "
+                            + "because C stores its elements inline and so has no null to hold. Remove "
+                            + "the '?' from '{spelled}?'.", reference.span());
+                    }
+                    return nonNull;
+                }
+            },
+            default -> {
+            },
+        }
+        return this.resolveType(reference);
+    }
+
+    resolveFixedArray(FixedArrayTypeNode fixed) -> Type {
+        Type element = this.resolveInlineArray(fixed.element());
+        if (element is ErrorType) {
+            return element;
+        }
+        long? length = this.fixedLength(fixed);
+        if (length == null) {
+            this.reportFixedLength(fixed);
+            return this.store.errorType();
+        }
+        return this.store.fixedArrayOf(element, length);
+    }
+
+    // The length of a fixed-size array, or null when it is not a whole number from 1 to 2147483647.
+    fixedLength(FixedArrayTypeNode fixed) -> long? {
+        ulong? written = literalvalues.integerMagnitude(fixed.length().text());
+        if (written == null || written < 1 || written > 2147483647) {
+            return null;
+        }
+        return written as long;
+    }
+
+    reportFixedLength(FixedArrayTypeNode fixed) {
+        this.report("The length of a fixed-size array must be a whole number from 1 to 2147483647, "
+            + "such as '16'. Change '{fixed.length().text()}' to a length in that range.",
+            fixed.length().span());
+    }
+
+    // Reports the innermost out-of-range length, and returns whether every length is in range.
+    reportFixedLengths(TypeNode reference) -> bool {
+        switch (reference) {
+            is FixedArrayTypeNode fixed -> {
+                if (!this.reportFixedLengths(fixed.element())) {
+                    return false;
+                }
+                if (this.fixedLength(fixed) == null) {
+                    this.reportFixedLength(fixed);
+                    return false;
+                }
+                return true;
+            },
+            is OptionalTypeNode optional -> {
+                if (optional.inner() is FixedArrayTypeNode) {
+                    return this.reportFixedLengths(optional.inner());
+                }
+            },
+            default -> {
+            },
+        }
+        return true;
+    }
+
+    // Refuses a fixed-size array written outside a field, such as a parameter or a return type. The
+    // whole written type is named, and the fix is the managed type at every level, so the fix has
+    // the declared shape: 'ulong[][]' for 'ulong[2][16]'.
+    refuseOutsideArray(TypeNode reference) -> Type {
+        Type element = this.resolveType(this.innermostElement(reference));
+        if (element is ErrorType) {
+            return this.store.errorType();
+        }
+        if (types.isVoidType(element)) {
+            this.report("'void' means no value, so it cannot be an array element type.",
+                reference.span());
+            return this.store.errorType();
+        }
+        string elementName = typenames.display(element);
+        string written = this.arraySpelling(reference, elementName, false);
+        string managed = this.arraySpelling(reference, elementName, true);
+        this.report("'{written}' is a fixed-size array. C lays such an array out inline, so only a "
+            + "field of an 'external struct' can have one. Write '{managed}' for an array that Ens "
+            + "manages.", reference.span());
+        return this.store.errorType();
+    }
+
     resolveTypeInner(TypeNode reference) -> Type {
         switch (reference) {
             is NamedTypeNode named -> {
@@ -333,7 +583,13 @@ public class TypeResolver {
                 }
                 return this.store.arrayOf(element);
             },
+            is FixedArrayTypeNode fixed -> {
+                return this.refuseOutsideArray(fixed);
+            },
             is OptionalTypeNode optional -> {
+                if (optional.inner() is FixedArrayTypeNode) {
+                    return this.refuseOutsideArray(optional);
+                }
                 Type inner = this.resolveType(optional.inner());
                 if (types.isVoidType(inner)) {
                     this.report("'void' means no value, so it cannot be marked nullable "
@@ -382,11 +638,37 @@ public class TypeResolver {
                     + "'() -> ...' for a function value that takes nothing.",
                     parameterReference.span());
                 failed = true;
+            } else if (reference.externalKeyword() != null && parameter is FunctionType) {
+                this.report("{this.names().quoted(parameter)} cannot be a parameter of an 'external' "
+                    + "function type yet, because the compiler cannot pass a C function pointer inside "
+                    + "another one. Write a primitive such as 'long', or an external type, in its place.",
+                    parameterReference.span());
+                failed = true;
+            } else if (reference.externalKeyword() != null && !convert.callbackCrossing(parameter)) {
+                this.report("{this.names().quoted(parameter)} cannot be a parameter of an 'external' "
+                    + "function type, because C receives only a primitive such as 'long', an "
+                    + "external type, or a nullable external type. Write one of those in its place.",
+                    parameterReference.span());
+                failed = true;
             }
             parameters.push(parameter);
         }
         Type returned = this.resolveType(reference.returnedType());
         let thrown = this.resolveFunctionThrows(reference);
+        if (reference.externalKeyword() != null && thrown.length > 0) {
+            this.report("An 'external' function type cannot declare 'throws', because C has no place "
+                + "to receive a thrown error. Remove the 'throws' list from the function type.",
+                reference.span());
+            failed = true;
+        }
+        if (reference.externalKeyword() != null && !failed && !(returned is ErrorType)
+                && !types.isVoidType(returned) && !convert.callbackCrossing(returned)) {
+            this.report("{this.names().quoted(returned)} cannot be the result of an 'external' function "
+                + "type, because C returns only a primitive such as 'int', an external type, a "
+                + "nullable external type, or nothing. Change the result type.",
+                reference.returnedType().span());
+            failed = true;
+        }
         if (failed || returned is ErrorType) {
             return this.store.errorType();
         }
@@ -395,8 +677,16 @@ public class TypeResolver {
             this.reportLentResult(lentResult, reference.returnedType().span());
             return this.store.errorType();
         }
-        bool shared = reference.sharedKeyword() != null;
-        Type resolved = this.store.functionOf(parameters.toArray(), returned, thrown, shared);
+        bool externalForm = reference.externalKeyword() != null;
+        bool shared = reference.sharedKeyword() != null || reference.repeatedSharedKeyword() != null;
+        if (externalForm && shared) {
+            Type written = this.store.functionOf(parameters.toArray(), returned, [], false, true);
+            this.report("Remove 'shared' from the function type. An 'external' function type is "
+                + "already shared, so write {this.names().quoted(written)} instead.",
+                reference.span());
+        }
+        Type resolved = this.store.functionOf(parameters.toArray(), returned, thrown, shared,
+            externalForm);
         // Requiring parentheses keeps the two readings of a trailing 'throws' visibly distinct.
         if (thrown.length > 0 && !parenthesized && !(resolved is ErrorType)) {
             string wrapped = this.names().quotedCode(["(", ")"], [resolved]);

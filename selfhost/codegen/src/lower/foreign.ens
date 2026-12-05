@@ -3,8 +3,10 @@
 // writes back to. Marshalling to the C shapes belongs to emission, which reads the sema types.
 import Expression from @ens.frontend.syntax.generated.nodes;
 import CallExpressionNode from @ens.frontend.syntax.generated.nodes;
+import LambdaExpressionNode from @ens.frontend.syntax.generated.nodes;
 import OutArgumentNode from @ens.frontend.syntax.generated.nodes;
 import NamedArgumentNode from @ens.frontend.syntax.generated.nodes;
+import Argument from @ens.frontend.syntax.generated.nodes;
 import Parameter from @ens.sema.model.typemembers;
 import Signature from @ens.sema.model.typemembers;
 import Type from @ens.sema.model.types;
@@ -16,7 +18,11 @@ import LoweringContext from lower.context;
 import lower.expressions;
 import lower.ownership;
 import lower.places;
+import lower.structs;
+import support.bridges;
+import support.cstruct;
 import support.primitives;
+import EirAccess from eir.model;
 import List from @std.collections.list;
 
 // Lowers a call to an external function. Foreign calls never unwind, so the owned temporaries
@@ -34,6 +40,7 @@ public lowerCall(LoweringContext lowering, FunctionInfo info, CallExpressionNode
     let values = new List<long>();
     let declaredTypes = new List<Type>();
     let outFlags = new List<bool>();
+    let callbackTargets = new List<string>();
     let temporaries = new List<long>();
     for (long i = 0; i < parameters.length; i++) {
         let parameterType = parameters[i].type();
@@ -43,6 +50,12 @@ public lowerCall(LoweringContext lowering, FunctionInfo info, CallExpressionNode
             return -1;
         }
         declaredTypes.push(parameterType);
+        string? callback = callbackTargetOf(lowering, info.symbol(), parameterType,
+            arguments.arguments(i));
+        if (callback == null) {
+            return -1;
+        }
+        callbackTargets.push(callback);
         switch (arguments.arguments(i)) {
             is OutArgumentNode out -> {
                 long address = lowerOutArgument(lowering, out, parameterType);
@@ -88,11 +101,68 @@ public lowerCall(LoweringContext lowering, FunctionInfo info, CallExpressionNode
         result = builder.newTemp(returnType);
     }
     builder.append(new EirForeignCall(result, returnType, info.symbol(), values.toArray(),
-        declaredTypes.toArray(), outFlags.toArray()));
+        declaredTypes.toArray(), outFlags.toArray(), callbackTargets.toArray()));
     for (long i = 0; i < temporaries.length(); i++) {
         ownership.releaseValue(lowering, temporaries.get(i));
     }
     return result;
+}
+
+// The lambda a function-typed argument crosses to C as, or "" when the argument passes as its own
+// machine value. What C is handed is a code pointer, and the object that code pointer expects is
+// the read-only global the compiler emits for one lambda, which no expression but that lambda's
+// own creation names, so only a lambda written at the call site that captures nothing can cross.
+// A null callback passes as the null pointer C reads as no callback at all. Null when the
+// argument is refused, with the reason already reported.
+callbackTargetOf(LoweringContext lowering, string symbol, Type parameterType, Argument argument)
+        -> string? {
+    if (primitives.functionOf(parameterType) == null || primitives.isExternalFunction(parameterType)
+            || bridges.takesFunctionValue(symbol)) {
+        return "";
+    }
+    Expression? value = null;
+    switch (argument) {
+        is NamedArgumentNode named -> {
+            value = named.value();
+        }
+        is Expression plain -> {
+            value = plain;
+        }
+        default -> { }
+    }
+    if (value == null) {
+        return "";
+    }
+    if (value is LambdaExpressionNode) {
+        let lambdaInfo = lowering.result().lambdaOf(value.green());
+        if (lambdaInfo == null) {
+            lowering.internalError("this lambda has no checked shape to lower", value.span());
+            return null;
+        }
+        if (lambdaInfo.captures().length > 0) {
+            lowering.unsupported("passing a function value that captures to the external function "
+                + "'{symbol}'", value.span(), "C is handed the function's code alone, so it cannot "
+                + "reach what the function kept. Write the function so that it captures nothing, "
+                + "such as a top-level function that reaches what it needs by name.");
+            return null;
+        }
+        string lambdaSymbol = lowering.index().lambdaSymbolOf(value.green(),
+            lowering.substitution()) ?? "";
+        if (lambdaSymbol.length == 0) {
+            lowering.internalError("this lambda has no lowered body to point at", value.span());
+            return null;
+        }
+        return lambdaSymbol;
+    }
+    if (primitives.isOptionalType(parameterType)
+            && primitives.isNullType(lowering.typeOf(value) ?? parameterType)) {
+        return "";
+    }
+    lowering.unsupported("passing a function value that is not written at the call site to the "
+        + "external function '{symbol}'", value.span(), "The code C calls is built from the function "
+        + "the argument names, and a value read from a variable can be any function. Write the "
+        + "lambda as the argument itself.");
+    return null;
 }
 
 // True for the '@std.ffi.fromCString' pseudo-generic, which is intercepted before generic
@@ -160,9 +230,13 @@ lowerOutArgument(LoweringContext lowering, OutArgumentNode out, Type parameterTy
 }
 
 // A plain argument at its declared type. A reference the argument produced is the caller's to
-// release once the call has run; the C side never keeps it.
+// release once the call has run; the C side never keeps it. An external struct, nullable or not,
+// crosses as the address of its storage, which C reads and, for an 'out' struct, writes.
 lowerValueArgument(LoweringContext lowering, Expression argument, Type parameterType,
                    List<long> temporaries) -> long {
+    if (cstruct.externalStructOf(parameterType) != null) {
+        return structs.addressAsParameter(lowering, argument, parameterType);
+    }
     long value = expressions.lowerConverted(lowering, argument, parameterType);
     if (value < 0) {
         return -1;

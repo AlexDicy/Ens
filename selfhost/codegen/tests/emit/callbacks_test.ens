@@ -1,0 +1,104 @@
+// The C-ABI thunk a function value crosses to a C function as: a function with C's own signature
+// that supplies the object the value's code pointer expects and hands C's arguments on, so that a
+// library holding nothing but a code pointer can call it.
+import @std.testing;
+import @ens.llvm.analysis;
+import support;
+import ModuleEmitter from emit.context;
+import emit.closures;
+import PrimitiveKind from @ens.sema.model.types;
+import TypeStore from @ens.sema.model.types;
+import FunctionType from @ens.sema.model.types;
+import @ens.sema.model.types;
+import support.primitives;
+
+// The type one callback crosses with: a function that takes an 'int' and answers 'returned', built
+// by the store the way sema builds the declared type.
+callbackType(TypeStore store, PrimitiveKind returned) -> FunctionType {
+    let built = store.functionOf([store.primitive(PrimitiveKind.Int)], store.primitive(returned),
+        [], true);
+    let functionType = primitives.functionOf(built);
+    if (functionType == null) {
+        panic("a built function type is not a function type");
+    }
+    return functionType;
+}
+
+// One thunk for that callback, emitted into a module of its own, with the module's text.
+thunkText(PrimitiveKind returned, string symbol) -> string throws {
+    let program = try support.lowerWholeProgram("main() -> int \{\n    return 0;\n\}\n");
+    let store = program.analysis.store();
+    let functionType = callbackType(store, returned);
+    let emitter = new ModuleEmitter("main", program.plans, support.hostTarget(), null);
+    closures.callbackThunk(emitter, functionType, symbol, true);
+    string text = analysis.moduleText(emitter.module);
+    string verdict = analysis.verify(emitter.module);
+    emitter.dispose();
+    try testing.assertEqual(verdict, "");
+    return text;
+}
+
+// The definitions the text holds, one line each: a thunk that is not a definition of its own would
+// not be callable by C.
+definitions(string text, string name) -> long {
+    long found = 0;
+    for (let line in text.lines()) {
+        if (line.startsWith("define ") && line.indexOf("@{name}(") >= 0) {
+            found++;
+        }
+    }
+    return found;
+}
+
+test "a callback that answers crosses as a thunk returning what the function returned" {
+    string text = try thunkText(PrimitiveKind.Int, "handler");
+    try testing.assertTrue(text.contains("define internal i32 @.callback.handler(i32"),
+        "the thunk's own signature is C's, and it is missing from: {text}");
+    try testing.assertTrue(text.contains("call i32 %callback.code(ptr getelementptr inbounds"),
+        "the thunk never calls the code pointer the object leads with: {text}");
+    try testing.assertTrue(text.contains(", i32 %0)"),
+        "the thunk never hands C's argument on behind the object: {text}");
+    try testing.assertTrue(text.contains("ret i32 %callback.result"),
+        "the thunk never returns the value C is given: {text}");
+}
+
+test "a callback that answers nothing crosses as a thunk returning nothing" {
+    string text = try thunkText(PrimitiveKind.Void, "silent");
+    try testing.assertTrue(text.contains("define internal void @.callback.silent(i32"),
+        "a thunk C calls for nothing must return nothing: {text}");
+    try testing.assertTrue(text.contains("call void %callback.code(ptr getelementptr inbounds"),
+        "the thunk never calls the code pointer the object leads with: {text}");
+    try testing.assertTrue(text.contains("ret void"),
+        "the thunk never returns: {text}");
+}
+
+test "one callback passed twice crosses as one thunk" {
+    let program = try support.lowerWholeProgram("main() -> int \{\n    return 0;\n\}\n");
+    let store = program.analysis.store();
+    let functionType = callbackType(store, PrimitiveKind.Void);
+    let emitter = new ModuleEmitter("main", program.plans, support.hostTarget(), null);
+    closures.callbackThunk(emitter, functionType, "handler", true);
+    closures.callbackThunk(emitter, functionType, "handler", true);
+    string text = analysis.moduleText(emitter.module);
+    emitter.dispose();
+    try testing.assertEqual(definitions(text, ".callback.handler"), 1);
+}
+
+test "a named function crosses as a thunk that calls it with the arguments alone" {
+    let program = try support.lowerWholeProgram("main() -> int \{\n    return 0;\n\}\n");
+    let store = program.analysis.store();
+    let functionType = callbackType(store, PrimitiveKind.Int);
+    let emitter = new ModuleEmitter("main", program.plans, support.hostTarget(), null);
+    closures.callbackThunk(emitter, functionType, "named", false);
+    string text = analysis.moduleText(emitter.module);
+    string verdict = analysis.verify(emitter.module);
+    emitter.dispose();
+    try testing.assertEqual(verdict, "");
+    try testing.assertTrue(text.contains("define internal i32 @.callback.named(i32"),
+        "the thunk's own signature is C's, and it is missing from: {text}");
+    try testing.assertTrue(text.contains("call i32 @named(i32 %0)"),
+        "the thunk never calls the named function with C's argument: {text}");
+    try testing.assertTrue(!text.contains("callback.code"),
+        "a named function has no closure object to read a code pointer from: {text}");
+}
+
