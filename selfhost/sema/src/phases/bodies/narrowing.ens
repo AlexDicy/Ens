@@ -917,9 +917,10 @@ public widenedReadHint(BodyChecker checker, Expression object, string member) ->
     string stored = storedClause(checker, widening, place);
     string example = typeTestExample(checker, object, tested);
     string note = diagnostics.carriedNote(widening.at(), "'{widening.place()}' is assigned here");
-    let other = widening.alongsideWrite();
-    if (other != null && !widening.afterTestInCondition() && !inLoop) {
-        note += diagnostics.carriedNote(other.at(), "'{other.place()}' is assigned here");
+    if (!widening.afterTestInCondition() && !inLoop) {
+        for (let other in widening.alongsideWrites()) {
+            note += diagnostics.carriedNote(other.at(), "'{other.place()}' is assigned here");
+        }
     }
     if (widening.afterTestInCondition()) {
         string reason = "'{widening.place()}' is assigned{stored} in the condition after the test, so "
@@ -944,16 +945,25 @@ public widenedReadHint(BodyChecker checker, Expression object, string member) ->
     return "{reason} Test '{place}' after the {widening.joinedStatement()}, as in {example}.";
 }
 
-// Where the write 'end' of the place spelled 'place' is, and the write in another branch that ended the same
-// proof where there is one, as in "'s' is assigned a 'Square' in one branch of the 'if' statement" and
-// "'s' is assigned a 'Square' in the first branch and a 'Triangle' in the second branch of the 'if' statement".
+// Where the write 'end' of the place spelled 'place' is, and the writes in the other branches that ended the
+// same proof, as in "'s' is assigned a 'Square' in one branch of the 'if' statement", "'s' is assigned a
+// 'Square' in the first branch and a 'Triangle' in the second branch of the 'if' statement" and "'s' is
+// assigned in more than one branch of the 'if' statement".
 assignedInJoin(BodyChecker checker, NarrowingEnd end, string place) -> string {
     string stored = storedClause(checker, end, place);
-    let other = end.alongsideWrite();
+    let others = end.alongsideWrites();
     let wording = end.joinWording()?.pair();
-    if (other == null || wording == null) {
+    if (others.isEmpty() || wording == null) {
         return "'{end.place()}' is assigned{stored} {end.joinedIn()}";
     }
+    if (others.length() > 1) {
+        bool same = true;
+        for (let other in others) {
+            same = same && other.place() == end.place() && storedClause(checker, other, place) == stored;
+        }
+        return "'{end.place()}' is assigned{same ? stored : ""} {wording.many()}";
+    }
+    let other = others.get(0);
     string otherStored = storedClause(checker, other, place);
     if (end.place() != other.place()) {
         return "'{end.place()}' is assigned{stored} {wording.first()} and '{other.place()}' is assigned"
@@ -1421,9 +1431,9 @@ joinNarrowings(BodyChecker checker, Map<NarrowingPath, Type> proven, Map<Narrowi
         if (provenType == null || joined.get(key) != null || !pathRootInScope(checker, key)) {
             continue;
         }
-        let dropping = droppedEnds(survivors, key, provenType, at);
+        let dropping = flattenWrites(droppedEnds(survivors, key, provenType, at));
         if (!dropping.isEmpty()) {
-            let ended = dropping.get(0).throughBranches(wording, otherWrite(dropping, at));
+            let ended = dropping.get(0).throughBranches(wording, otherWrites(dropping, at));
             checker.narrowing().endProof(key, ended.narrowedFrom(provenType));
         } else {
             checker.narrowing().clearPath(key);
@@ -1441,7 +1451,7 @@ joinNarrowings(BodyChecker checker, Map<NarrowingPath, Type> proven, Map<Narrowi
             checker.narrowing().clearPath(key);
             checker.narrowing().narrow(key, joinedType);
         }
-        let writing = joinedWrites(survivors, key, joinedType, before, at);
+        let writing = flattenWrites(joinedWrites(survivors, key, joinedType, before, at));
         if (writing.isEmpty()) {
             continue;
         }
@@ -1450,7 +1460,7 @@ joinNarrowings(BodyChecker checker, Map<NarrowingPath, Type> proven, Map<Narrowi
             checker.narrowing().noteWrite(key, write);
             continue;
         }
-        let joinedEnd = write.throughBranches(wording, otherWrite(writing, at));
+        let joinedEnd = write.throughBranches(wording, otherWrites(writing, at));
         if (before != null && before != joinedType
                 && convert.isAssignableStrict(joinedType, before)) {
             joinedEnd = joinedEnd.narrowedFrom(before);
@@ -1460,59 +1470,74 @@ joinNarrowings(BodyChecker checker, Map<NarrowingPath, Type> proven, Map<Narrowi
 }
 
 // The writes that dropped the proof 'dropped' of 'path', which held before the branches end and holds where
-// they meet no more, one for each branch, in order: those that ended it in a branch that holds no proof of
-// it, before one that the start of a loop around 'at' recorded, or else those in a branch that left a proof
-// of a type 'dropped' does not hold. Empty where no write did.
+// they meet no more, one for each branch, in order: in each branch the write that ended it, or else the one
+// that left a proof of a type 'dropped' does not hold, all before the first that the start of a loop around
+// 'at' recorded unless no branch has one that does not. Empty where no write did.
 droppedEnds(List<BranchNarrowings> survivors, NarrowingPath path, Type dropped, Span at)
             -> List<NarrowingEnd> {
     let found = new List<NarrowingEnd>();
     NarrowingEnd? started = null;
     for (let survivor in survivors) {
-        let ended = survivor.ends.get(path);
-        if (ended == null || survivor.proofs.get(path) != null) {
-            continue;
-        }
-        if (firstPassProof(ended, at) == null) {
-            found.push(ended);
-        } else {
-            started = started ?? ended;
-        }
-    }
-    if (!found.isEmpty()) {
-        return found;
-    }
-    if (started != null) {
-        found.push(started);
-        return found;
-    }
-    for (let survivor in survivors) {
         let proven = survivor.proofs.get(path);
+        let ended = survivor.ends.get(path);
         let write = survivor.writes.get(path);
-        if (proven != null && write != null && writtenIn(write, at)
+        if (ended != null && proven == null) {
+            if (firstPassProof(ended, at) == null) {
+                found.push(ended);
+            } else {
+                started = started ?? ended;
+            }
+        } else if (ended == null && proven != null && write != null && writtenIn(write, at)
                 && !convert.isAssignableStrict(dropped, proven)) {
             found.push(write);
         }
     }
+    if (found.isEmpty() && started != null) {
+        found.push(started);
+    }
     return found;
 }
 
-// The first of 'writes' after the first that is written in the statement at 'at', and not before it, or
-// null where there is none.
-otherWrite(List<NarrowingEnd> writes, Span at) -> NarrowingEnd? {
+// 'writes' in order, each followed by the writes named alongside it, and none twice.
+flattenWrites(List<NarrowingEnd> writes) -> List<NarrowingEnd> {
+    let flat = new List<NarrowingEnd>();
+    addWrites(flat, writes);
+    return flat;
+}
+
+addWrites(List<NarrowingEnd> flat, List<NarrowingEnd> writes) {
+    for (let write in writes) {
+        bool known = false;
+        for (let present in flat) {
+            known = known || sameSpan(present.at(), write.at());
+        }
+        if (!known) {
+            flat.push(write);
+            addWrites(flat, write.alongsideWrites());
+        }
+    }
+}
+
+sameSpan(Span first, Span second) -> bool {
+    return first.start == second.start && first.length == second.length;
+}
+
+// The writes of 'writes' after the first that are written in the statement at 'at', and not before it.
+otherWrites(List<NarrowingEnd> writes, Span at) -> List<NarrowingEnd> {
+    let others = new List<NarrowingEnd>();
     for (long i = 1; i < writes.length(); i++) {
         let write = writes.get(i);
         if (writtenIn(write, at) && firstPassProof(write, at) == null) {
-            return write;
+            others.push(write);
         }
     }
-    return null;
+    return others;
 }
 
 // The writes that left the proof 'joined' of 'path' where branches meet, after the proof 'before' held,
-// one for each branch, in order: those that left that proof itself, or else those that left a proof wider
-// than 'before' or not related to it, or else those that left a proof at all, each before the first that
-// the start of a loop around 'at' recorded or one before 'at' that a test narrowed. Empty where no write
-// left one.
+// one for each branch, in order: those that left that proof itself or a proof wider than 'before' or not
+// related to it, or else the first that left a proof at all, or else the first that the start of a loop
+// around 'at' recorded or one before 'at' that a test narrowed. Empty where no write left one.
 joinedWrites(List<BranchNarrowings> survivors, NarrowingPath path, Type joined, Type? before, Span at)
              -> List<NarrowingEnd> {
     let exact = new List<NarrowingEnd>();
@@ -1536,13 +1561,23 @@ joinedWrites(List<BranchNarrowings> survivors, NarrowingPath path, Type joined, 
             any.push(write);
         }
     }
-    if (!exact.isEmpty()) {
-        return exact;
+    let leaving = new List<NarrowingEnd>();
+    for (let survivor in survivors) {
+        let write = survivor.writes.get(path);
+        if (write != null && (exact.contains(write) || widening.contains(write))) {
+            leaving.push(write);
+        }
     }
-    if (!widening.isEmpty()) {
-        return widening;
+    if (!leaving.isEmpty()) {
+        return leaving;
     }
-    return any.isEmpty() ? outside : any;
+    let first = new List<NarrowingEnd>();
+    if (!any.isEmpty()) {
+        first.push(any.get(0));
+    } else if (!outside.isEmpty()) {
+        first.push(outside.get(0));
+    }
+    return first;
 }
 
 // The branches of a '?:' analyzed so far, each from what holds where they start: their values, and what
