@@ -2103,7 +2103,9 @@ read(HANDLE h, byte[] buf) -> uint {
 - A field of an `external struct` may also be a fixed-size array of numbers or `bool`, written with its length after the element type, as in `ulong[16] mask;`, and the length is a whole number from 1 to 2147483647.
 - A fixed-size array field is laid out inline, at the offset and with the size C gives it, and it crosses to C as part of its struct.
 - A fixed-size array field takes no value: a struct literal leaves it out, and every element starts at 0.
-- The elements of a fixed-size array field cannot be read or written yet, so using the field, comparing or hashing the struct, and converting the struct to a string are each an error that names the field.
+- An element of a fixed-size array field is read and written by its index, as in `sig.mask[3]` and `sig.mask[3] = 0`, and an index outside 0 to the length minus 1 panics, as it does for an array.
+- An index written as a number outside that range is an error.
+- A fixed-size array field cannot be used as a whole, so assigning it, passing it, taking its `length`, looping over it, comparing or hashing the struct, and converting the struct to a string are each an error that names the field.
 - A fixed-size array may be written nowhere else, not as a local, a parameter, a class field or a field of an ordinary struct, and the compiler names the place.
 - A class, an ordinary struct, an array or a function value cannot be a field of an `external struct`, and the compiler names the field that has one.
 - A `string` or `string?` field is passed to C as the pointer to its bytes, valid only for the call, and a `string?` that is null is passed as NULL.
