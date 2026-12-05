@@ -3710,6 +3710,38 @@ main() -> int {
                 "!stub ran")
             run(host_exe, {"frobnicate"}, nothing_installed, 2, "ens: ", "!stub ran")
 
+            -- a manifest with a line this toolchain cannot read still reaches the toolchain that
+            -- can: the one to run is chosen from the 'ens' lines alone, whether it is installed, asked
+            -- for by name or has to be downloaded, and with none to choose the problems are reported
+            local unread = path.join(root, "unread")
+            os.mkdir(path.join(unread, "src"))
+            io.writefile(path.join(unread, "ens.package"),
+                'package demo.unread {\n    ens "9.9";\n    frobnicate "yes";\n}\n')
+            io.writefile(path.join(unread, "src", "main.ens"), "main() -> int {\n    return 0;\n}\n")
+            local unread_members = path.join(root, "unread members")
+            os.mkdir(path.join(unread_members, "app", "src"))
+            io.writefile(path.join(unread_members, "ens.package"),
+                'workspace {\n    member "app";\n}\n')
+            io.writefile(path.join(unread_members, "app", "ens.package"),
+                'package demo.app {\n    ens "9.9";\n    frobnicate "yes";\n}\n')
+            io.writefile(path.join(unread_members, "app", "src", "main.ens"),
+                "main() -> int {\n    return 0;\n}\n")
+            run(host_exe, {"check", unread}, stubbed, 7, "stub ran: check " .. unread, handed,
+                "!Expected a")
+            run(host_exe, {"check", unread_members}, stubbed, 7,
+                "stub ran: check " .. unread_members, handed, "!Expected a")
+            run(host_exe, {"check", unread, "--toolchain", "9.9.5"}, stubbed, 7,
+                "stub ran: check " .. unread .. " --toolchain 9.9.5", "!Expected a")
+            run(host_exe, {"check", unread, "--offline"}, nothing_installed, 1,
+                "needs Ens 9.9 or later. '--offline' does not allow downloading it", "!Expected a")
+            local unread_here = path.join(root, "unread here")
+            os.mkdir(path.join(unread_here, "src"))
+            io.writefile(path.join(unread_here, "ens.package"),
+                'package demo.here {\n    ens "0.1";\n    frobnicate "yes";\n}\n')
+            io.writefile(path.join(unread_here, "src", "main.ens"), "main() -> int {\n    return 0;\n}\n")
+            run(host_exe, {"check", unread_here}, nothing_installed, 1, "error: Expected a 'version'",
+                "here: 1 problem in its ens.package", "!stub ran")
+
             -- 'toolchain list' goes to the newest toolchain like any other command, and marks it
             run(host_exe, {"toolchain", "list"}, chains, 0,
                 "Installed in '" .. slashed(toolchains) .. "':\n  9.9.2 (this toolchain)\n  9.9.0")
