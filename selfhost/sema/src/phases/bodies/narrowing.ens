@@ -33,6 +33,7 @@ import LambdaExpressionNode from @ens.frontend.syntax.generated.nodes;
 import TernaryExpressionNode from @ens.frontend.syntax.generated.nodes;
 import Statement from @ens.frontend.syntax.generated.nodes;
 import SyntaxKind from @ens.frontend.syntax.generated.kind;
+import ExitScope from model.flow;
 import Span from @ens.frontend.support.source;
 import LocalBinding from model.scopes;
 import model.capabilities;
@@ -424,10 +425,11 @@ nullProofWithin(BodyChecker checker, Expression condition, bool conditionHolds, 
     return new NullComparison(found.node, found.testHolds, whole);
 }
 
-// Where a read that a test proves null is: the branch of an 'if', the right side of a '&&' or
-// '||', a value of a '?:', or the body of a 'while'.
+// Where a read that a test proves null is: the branch of an 'if', the code after an 'if' that one
+// branch leaves, the right side of a '&&' or '||', a value of a '?:', or the body of a 'while'.
 public enum NullSite {
     IfBranch,
+    AfterIf,
     RightOfAnd,
     RightOfOr,
     TernaryValue,
@@ -436,7 +438,7 @@ public enum NullSite {
 
 // The place a read is in, where it runs only where the place it reads is null: the comparison with
 // 'null' that proves it as written and written the other way round, whether that comparison is true
-// there, whether the read is in the 'true' side of its test, and whether the other side is written.
+// there, whether the read runs where its test is true, and whether the other side is written.
 public final class NullBranch {
     protected NullSite kind;
     protected string provenBy;
@@ -516,6 +518,9 @@ nullBranchAt(BodyChecker checker, SyntaxNode node, Expression value, NarrowingPa
         -> NullBranch? {
     if (node is IfStatementNode) {
         return nullBranchIn(checker, node, value, path);
+    }
+    if (node is BlockNode) {
+        return nullAfterIfIn(checker, node, value, path);
     }
     if (node is WhileStatementNode) {
         return nullLoopIn(checker, node, value, path);
@@ -660,6 +665,84 @@ nullBranchIn(BodyChecker checker, IfStatementNode statement, Expression value, N
     return new NullBranch(NullSite.IfBranch, wording.oneLineSpelling(comparison.node),
         flippedTest(comparison.node), comparison.testHolds, inThen, otherWritten,
         comparison.whole);
+}
+
+// The 'if' before 'value' in the statements of 'block' that only one branch falls through, where that
+// branch runs only where 'path' is null, or null where no such 'if' proves that, or a write comes
+// between it and the read.
+nullAfterIfIn(BodyChecker checker, BlockNode block, Expression value, NarrowingPath path)
+        -> NullBranch? {
+    let root = path.root();
+    if (root == null) {
+        return null;
+    }
+    long reading = -1;
+    for (long i = 0; i < block.statementsCount(); i++) {
+        if (within(value.span(), block.statements(i).span())) {
+            reading = i;
+        }
+    }
+    if (reading < 0 || writesNameBefore(checker, block.statements(reading), value.span().start, path)) {
+        return null;
+    }
+    for (long i = reading - 1; i >= 0; i--) {
+        let statement = block.statements(i);
+        if (statement is IfStatementNode) {
+            let found = nullAfterIf(checker, statement, value, path);
+            if (found != null) {
+                if (writesNameInLoopAround(checker, value, block, path)) {
+                    return null;
+                }
+                return found;
+            }
+        }
+        if (writeNamesOf(checker, statement).contains(root.name())) {
+            return null;
+        }
+    }
+    return null;
+}
+
+// The code after the 'if' 'statement', where it runs only where 'path' is null because the branch the
+// other test value takes leaves, or null where no test proves that, both or neither branch leaves, or
+// the condition or the branch that runs writes the place.
+nullAfterIf(BodyChecker checker, IfStatementNode statement, Expression value, NarrowingPath path)
+        -> NullBranch? {
+    let elseClause = statement.elseClause();
+    bool thenLeaves = flow.blockTerminates(statement.thenBranch(), ExitScope.Branch, checker);
+    bool elseLeaves = false;
+    SyntaxNode? elseBranch = null;
+    if (elseClause != null) {
+        switch (elseClause.body()) {
+            is BlockNode block -> {
+                elseLeaves = flow.blockTerminates(block, ExitScope.Branch, checker);
+                elseBranch = block;
+            },
+            is IfStatementNode chained -> {
+                elseLeaves = flow.ifTerminates(chained, ExitScope.Branch, checker);
+                elseBranch = chained;
+            },
+            default -> { return null; },
+        }
+    }
+    if (thenLeaves == elseLeaves) {
+        return null;
+    }
+    let comparison = nullProofIn(checker, statement.condition(), elseLeaves, path);
+    if (comparison == null) {
+        return null;
+    }
+    SyntaxNode? continues = elseBranch;
+    if (elseLeaves) {
+        continues = statement.thenBranch();
+    }
+    long at = value.span().start;
+    if (writesNameBefore(checker, statement.condition(), at, path)
+            || (continues != null && writesNameBefore(checker, continues, at, path))) {
+        return null;
+    }
+    return new NullBranch(NullSite.AfterIf, wording.oneLineSpelling(comparison.node),
+        flippedTest(comparison.node), comparison.testHolds, elseLeaves, false, comparison.whole);
 }
 
 // Whether a part of 'node' that comes before the offset 'at' writes a local or a parameter named for
