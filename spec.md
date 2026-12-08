@@ -1044,6 +1044,7 @@ A name is matched exactly as written, against the running toolchain's own releas
 A whole release asked for by name, such as `0.14.2`, is downloaded and installed when it is not installed, and asking for anything else that is not installed, such as `0.14`, is an error.
 A download prints where it comes from on the error stream, unless `--quiet` is given.
 A command line the running toolchain cannot read, such as a command added in a later version, is handed to the newest installed toolchain to be read there, unless it is written with `--toolchain`, which the running toolchain could not read out of it.
+A manifest the running toolchain cannot read in full, such as one with a line added in a later version, does not stop the command from going to another toolchain: it is chosen from the `ens` versions the manifests declare, or by `--toolchain`, and it reports whatever is wrong with the manifests.
 The command line reaches the other toolchain exactly as it was written, and a toolchain that was handed the work never hands it on again, so there is at most one hop.
 
 ---
