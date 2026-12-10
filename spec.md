@@ -2235,7 +2235,7 @@ The word stays an ordinary identifier everywhere else, so a variable, field, par
 
 The library is a set of module families under `@std`, and an import names a module rather than a family, so the chapters below give the module every type and function lives in.
 `@std.core` and `@std.io.print` are the two modules the compiler imports for every program.
-The families are `@std.collections` for the walking contracts and the containers, `@std.text` for the members of `string` together with `StringBuilder` and the parsers, `@std.io` for byte streams and the streams a program starts with, `@std.fs` for paths and files, `@std.environment` for what surrounds a running program, `@std.process` for starting other programs, `@std.platform` for `Platform`, `@std.tasks` for tasks and the values they share, `@std.parallel` for one body run over many pieces of data at once, `@std.testing` for what a test throws, and `@std.ffi` for reading a C string.
+The families are `@std.collections` for the walking contracts and the containers, `@std.text` for the members of `string` together with `StringBuilder` and the parsers, `@std.io` for byte streams and the streams a program starts with, `@std.fs` for paths and files, `@std.environment` for what surrounds a running program, `@std.process` for starting other programs and listening for signals, `@std.platform` for `Platform`, `@std.tasks` for tasks and the values they share, `@std.parallel` for one body run over many pieces of data at once, `@std.testing` for what a test throws, and `@std.ffi` for reading a C string.
 A family's own name is a module too where one type stands at its head, which is why `@std.fs` is where `Path` lives while `@std.collections` is a prefix alone.
 `@std.system` exports nothing: it holds the library's own calls into the operating system, which are internal to the library rather than part of what a program writes.
 
@@ -2454,7 +2454,7 @@ describeRun() {
 
 ---
 
-`@std.process` starts other programs.
+`@std.process` starts other programs and listens for signals.
 No command interpreter takes part unless one is asked for by name, so every argument reaches the program exactly as written, whatever spaces or quotes it holds, and nothing is expanded on the way.
 `process.run(program, arguments, workingDirectory, environment, captureOutput)` runs a program, waits for it to finish, and returns a `CommandOutput`.
 Everything after the program is optional: the arguments default to none, the working directory and the environment to this process's own, and `captureOutput` to `false`.
@@ -2528,6 +2528,41 @@ relay(string url) -> int throws ProcessError, IoError {
     }
     let status = try child.wait();
     return status.code;
+}
+```
+
+`process.listen(signals)` returns a `SignalListener`, and while it is alive each of the listed signals that arrives is received from it rather than handled the way the system handles it.
+A `Signal` is one of four, numbered as Linux and macOS number them: `Hangup` (1) for a closed terminal, `Interrupt` (2) for Ctrl+C, `Quit` (3) for Ctrl+\, and `Terminate` (15) for a request to end, as `kill` sends.
+On Windows, which has no signals, a console event arrives as the signal that means the same: Ctrl+C as `Interrupt`, Ctrl+Break as `Quit`, a closed console as `Hangup`, and a logoff or a shutdown as `Terminate`.
+`receive()` returns the next signal, waiting for one as a channel's `receive` does, and a task cancelled while it waits throws `Cancelled`.
+`receive(timeoutMillis)` is the same call bounded, returning `null` once that many milliseconds have passed with no signal.
+Every listener of a signal receives each arrival, in the order the signals arrived, and a signal that arrives again before the listener received it is received once, as the system itself merges a signal that is still pending.
+Releasing the last listener of a signal hands it back to the system as it was before the first listen, so a signal that was ignored when the program started is ignored again.
+`listen([])` is a mistake in the program and panics.
+
+No code of the program runs inside a signal handler.
+The handler writes the signal's number into a pipe and returns, and the thread that runs timers and watches pipes for waiting tasks reads it and wakes the listeners.
+Listening for the first time opens that pipe, and a program with no descriptors left for it gets a `SignalError`, whose `nativeError` is the system's own number.
+On Windows the system ends the program a few seconds after its console is closed, or after a logoff or a shutdown begins, whatever the program does, so a listener for `Hangup` or `Terminate` has those seconds to finish.
+Windows reports a logoff or a shutdown only to programs it counts as console programs, which excludes any program that loads the Windows shell library, as an Ens program does to read its command line, so there `Terminate` may never arrive.
+
+```ens
+import @std.process;
+import Signal from @std.process;
+import SignalError from @std.process;
+import Cancelled from @std.tasks;
+import @std.tasks;
+
+serve() throws Cancelled { /* ... */ }
+
+main() -> int throws SignalError, Cancelled {
+    let stop = try process.listen([Signal.Interrupt, Signal.Terminate]);
+    return try tasks.scope((scope) -> {
+        scope.launch(() -> try serve());
+        let signal = try stop.receive();
+        scope.cancel();
+        return signal == Signal.Interrupt ? 130 : 0;
+    });
 }
 ```
 

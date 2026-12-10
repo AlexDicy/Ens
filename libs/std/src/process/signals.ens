@@ -1,0 +1,240 @@
+// Listening for signals. Every signal a program listens for arrives as one byte in a pipe, which
+// the events thread reads and hands on to each listener of that signal, so no code of the program
+// runs inside a signal handler.
+import Signal from @std.process;
+import SignalError from @std.process;
+import List from @std.collections.list;
+import CFile from @std.system;
+import ThreadLock from @std.system;
+import WatchState from @std.system;
+import @std.system;
+import Cancelled from @std.tasks;
+import Monitor from @std.tasks;
+import Clockwork from @std.tasks.waiting;
+import WaitList from @std.tasks.waiting;
+
+// What one listener has been sent and has not yet received, in the order it arrived. A signal that
+// arrives again before the first arrival was received is merged into it.
+public shared final class SignalInbox {
+    const Monitor lock;
+    const WaitList waiting;
+    public const Signal[] signals;
+    List<Signal> arrived;
+
+    public constructor(this.signals) {
+        this.lock = new Monitor();
+        this.waiting = new WaitList();
+        this.arrived = new List<Signal>();
+    }
+
+    public listensFor(Signal signal) -> bool {
+        for (let listened in this.signals) {
+            if (listened == signal) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public deliver(Signal signal) {
+        this.lock.enter();
+        if (this.arrived.indexOf(signal) < 0) {
+            this.arrived.push(signal);
+            this.waiting.wakeOne();
+        }
+        this.lock.leave();
+    }
+
+    // The first signal not yet received, waiting for one.
+    public next() -> Signal throws Cancelled {
+        this.lock.enter();
+        try this.await(-1);
+        return this.removeFirst();
+    }
+
+    // The first signal not yet received, waiting at most `limitMillis` milliseconds for one, and
+    // null once they passed with none.
+    public take(long limitMillis) -> Signal? throws Cancelled {
+        this.lock.enter();
+        try this.await(limitMillis);
+        if (this.arrived.isEmpty()) {
+            this.lock.leave();
+            return null;
+        }
+        return this.removeFirst();
+    }
+
+    // Waits, with the lock held, until a signal has arrived, or until `limitMillis` milliseconds
+    // passed when it is not negative. The lock is held on return, and released before a throw.
+    await(long limitMillis) throws Cancelled {
+        long deadline = system.monotonicMillis() + limitMillis;
+        while (this.arrived.isEmpty()) {
+            long left = -1;
+            if (limitMillis >= 0) {
+                left = deadline - system.monotonicMillis();
+                if (left <= 0) {
+                    return;
+                }
+            }
+            if (!this.lock.waitUnlessCancelled(this.waiting, left)) {
+                this.lock.leave();
+                throw new Cancelled();
+            }
+        }
+    }
+
+    // Takes the first signal and releases the lock.
+    removeFirst() -> Signal {
+        let first = this.arrived.removeAt(0);
+        this.lock.leave();
+        return first;
+    }
+}
+
+// The pipe every signal arrives through, opened the first time a program listens and kept from
+// then on, the listeners each arrival goes to, and how many of them listen for each signal. A
+// signal is caught while one listener or more listens for it, and handled as it was before once
+// none does.
+public shared final class SignalHub {
+    public static lazy const SignalHub hub = new SignalHub();
+
+    // How long a pipe the events thread could not watch or read is left before it is tried again.
+    static const long retryMillis = 50;
+
+    // One slot per number a signal can have, which every Signal member stays below.
+    static const long slots = 32;
+
+    const ThreadLock lock;
+    CFile? pipe;
+    List<SignalInbox> inboxes;
+    long[] listeners;
+
+    protected constructor() {
+        this.lock = system.createLock();
+        this.pipe = null;
+        this.inboxes = new List<SignalInbox>();
+        this.listeners = new long[SignalHub.slots];
+    }
+
+    // Sends each arrival of a signal `inbox` listens for to it from now on.
+    public join(SignalInbox inbox) throws SignalError {
+        system.acquireLock(this.lock);
+        int opened = this.open();
+        if (opened != 0) {
+            system.releaseLock(this.lock);
+            throw new SignalError(
+                "could not listen for signals: the system reported error {opened}", opened);
+        }
+        let started = new List<Signal>();
+        for (let signal in inbox.signals) {
+            long number = signal as long;
+            if (this.listeners[number] == 0) {
+                int code = system.listenForSignal(number as int, true);
+                if (code != 0) {
+                    for (let undone in started) {
+                        this.forget(undone);
+                    }
+                    system.releaseLock(this.lock);
+                    throw new SignalError(
+                        "could not listen for '{signal}': the system reported error {code}", code);
+                }
+            }
+            this.listeners[number] = this.listeners[number] + 1;
+            started.push(signal);
+        }
+        this.inboxes.push(inbox);
+        system.releaseLock(this.lock);
+    }
+
+    // Stops sending arrivals to `inbox`, and hands back each signal nothing listens for any more.
+    public leave(SignalInbox inbox) {
+        system.acquireLock(this.lock);
+        if (this.inboxes.remove(inbox)) {
+            for (let signal in inbox.signals) {
+                this.forget(signal);
+            }
+        }
+        system.releaseLock(this.lock);
+    }
+
+    // One listener fewer for `signal`, which is handled as it was before once none is left.
+    forget(Signal signal) {
+        long number = signal as long;
+        this.listeners[number] = this.listeners[number] - 1;
+        if (this.listeners[number] == 0) {
+            let restored = system.listenForSignal(number as int, false);
+        }
+    }
+
+    // Opens the pipe and starts watching it, unless that was done before. Returns 0, or the
+    // system's number for why the pipe could not be opened.
+    open() -> int {
+        if (this.pipe != null) {
+            return 0;
+        }
+        let opened = system.openSignals();
+        CFile? pipe = opened.handle;
+        if (pipe == null) {
+            return opened.code;
+        }
+        this.pipe = pipe;
+        this.watch();
+        return 0;
+    }
+
+    // Has the events thread read the pipe once it holds bytes.
+    watch() {
+        CFile? pipe = this.pipe;
+        if (pipe == null) {
+            return;
+        }
+        let events = Clockwork.events;
+        long token = events.enlistAction(() -> this.drain());
+        let watched = system.watchStream(pipe, events.poller, token);
+        switch (watched.state) {
+            WatchState.watching -> { },
+            WatchState.ready -> {
+                events.discharge(token);
+                events.runAt(system.monotonicMillis(), () -> this.drain());
+            },
+            WatchState.unwatchable, WatchState.failed -> {
+                events.discharge(token);
+                this.retry();
+            },
+        }
+    }
+
+    retry() {
+        Clockwork.events.runAt(system.monotonicMillis() + SignalHub.retryMillis,
+            () -> this.watch());
+    }
+
+    // Reads what the pipe holds, which a watch reported ready so the read does not wait, sends each
+    // signal to its listeners, and watches the pipe again.
+    drain() {
+        CFile? pipe = this.pipe;
+        if (pipe == null) {
+            return;
+        }
+        byte[] buffer = new byte[64];
+        let read = system.readFromHandle(pipe, buffer);
+        if (read.code != 0 || read.count == 0) {
+            this.retry();
+            return;
+        }
+        system.acquireLock(this.lock);
+        for (long i = 0; i < read.count; i++) {
+            Signal? signal = (buffer[i] as int) as? Signal;
+            if (signal == null) {
+                continue;
+            }
+            for (let inbox in this.inboxes) {
+                if (inbox.listensFor(signal)) {
+                    inbox.deliver(signal);
+                }
+            }
+        }
+        system.releaseLock(this.lock);
+        this.watch();
+    }
+}

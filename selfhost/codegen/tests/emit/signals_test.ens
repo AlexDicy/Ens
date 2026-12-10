@@ -1,0 +1,126 @@
+// The signal bridges each platform is given, held to the verifier from whichever host runs the
+// suite: the pipe a handler writes each signal's number into, what the handler does inside the
+// signal, and how a listen catches a signal and gives it back.
+import @std.testing;
+import EmissionHost from support;
+import emit.signals;
+
+// The module's text once one target's signal pipe is opened and a signal is listened for.
+moduleText(string triple) -> string throws {
+    let host = new EmissionHost("signals_{triple}");
+    host.retarget(triple);
+    let runtime = host.runtime;
+    runtime.call(signals.openRuntime(runtime), [runtime.nullPointer()], "pipe");
+    runtime.call(signals.listenRuntime(runtime), [runtime.int32(2), runtime.int32(1)], "listened");
+    string text = host.text();
+    try host.finish();
+    return text;
+}
+
+// One function's body, from its definition to the brace that closes it.
+bodyOf(string text, string name) -> string throws {
+    long start = text.indexOf("define internal {name}(");
+    try testing.assertTrue(start >= 0, "'{name}' was never defined: {text}");
+    string rest = text.substring(start, text.length);
+    long end = rest.indexOf("\n}");
+    try testing.assertTrue(end >= 0, "'{name}' was left unclosed: {rest}");
+    return rest.substring(0, end);
+}
+
+test "a POSIX signal pipe keeps both ends from children and never waits to write" {
+    for (let triple in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]) {
+        string open = try bodyOf(try moduleText(triple), "ptr @ens_signal_open");
+        try testing.assertTrue(open.indexOf("call i32 @pipe(ptr %ends)") >= 0,
+            "'{triple}' does not open a pipe: {open}");
+        try testing.assertTrue(open.indexOf("(i32 %reading, i32 2, i32 1)") >= 0
+            && open.indexOf("(i32 %writing, i32 2, i32 1)") >= 0,
+            "'{triple}' does not keep both ends from children: {open}");
+        try testing.assertTrue(open.indexOf("(i32 %writing, i32 4, i32 2048)") >= 0,
+            "'{triple}' leaves the write end waiting on a full pipe: {open}");
+        try testing.assertTrue(open.indexOf("@fdopen(i32 %reading") >= 0
+            && open.indexOf("store i32 %writing, ptr @ens_signal_pipe") >= 0,
+            "'{triple}' does not hand the read end over as a stream and keep the write end: {open}");
+    }
+    string darwin = try bodyOf(try moduleText("aarch64-apple-darwin23"), "ptr @ens_signal_open");
+    try testing.assertTrue(darwin.indexOf("(i32 %writing, i32 4, i32 4)") >= 0,
+        "macOS does not use its own number for a write that never waits: {darwin}");
+}
+
+// A caller can inline a bridge into a module of its own, so every module keeps the one pipe and
+// the one table the whole program shares, whichever of them opened the pipe or took a listen.
+test "the pipe and the tables are one for the whole program" {
+    try expectShared("x86_64-unknown-linux-gnu", ["ens_signal_pipe", "ens_signal_saved"]);
+    try expectShared("x86_64-pc-windows-msvc", ["ens_signal_pipe", "ens_signal_listening"]);
+}
+
+expectShared(string triple, string[] names) throws {
+    string text = try moduleText(triple);
+    for (let name in names) {
+        try testing.assertTrue(text.indexOf("@{name} = linkonce_odr global") >= 0
+            && text.indexOf("${name} = comdat any") >= 0,
+            "'{triple}' does not keep one '{name}' for every module: {text}");
+    }
+}
+
+test "a POSIX handler writes the signal's number and leaves errno as it was" {
+    string text = try moduleText("x86_64-unknown-linux-gnu");
+    string handler = try bodyOf(text, "void @ens_signal_handler");
+    long kept = handler.indexOf("%kept = load i32, ptr %errno");
+    long written = handler.indexOf("@write(i32 %pipe, ptr %number, i64 1)");
+    long restored = handler.indexOf("store i32 %kept, ptr %errno");
+    try testing.assertTrue(kept >= 0 && written > kept && restored > written,
+        "the handler does not keep errno around one write of the number: {handler}");
+    try testing.assertTrue(handler.indexOf("call", written + 1) < 0
+        || handler.indexOf("call", written + 1) > restored,
+        "the handler calls something after its write: {handler}");
+}
+
+test "a POSIX listen catches the signal and gives back what it replaced" {
+    for (let triple in ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin23"]) {
+        string listen = try bodyOf(try moduleText(triple), "i32 @ens_signal_listen");
+        try testing.assertTrue(listen.indexOf("@signal(i32 %0, ptr @ens_signal_handler)") >= 0
+            && listen.indexOf("store ptr %previous, ptr %slot") >= 0,
+            "'{triple}' does not keep what the handler replaced: {listen}");
+        try testing.assertTrue(listen.indexOf("%saved = load ptr, ptr %slot") >= 0
+            && listen.indexOf("@signal(i32 %0, ptr %saved)") >= 0,
+            "'{triple}' does not put back what was replaced: {listen}");
+        try testing.assertTrue(listen.indexOf("icmp eq i64") >= 0 && listen.indexOf(", -1") >= 0,
+            "'{triple}' does not tell a refused signal apart: {listen}");
+    }
+}
+
+test "a Windows signal pipe is an anonymous pipe and registers the handler" {
+    for (let triple in ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"]) {
+        string open = try bodyOf(try moduleText(triple), "ptr @ens_signal_open");
+        try testing.assertTrue(open.indexOf("@CreatePipe(ptr %reading, ptr %writing, ptr null, i32 0)")
+            >= 0, "'{triple}' does not open a pipe no child inherits: {open}");
+        try testing.assertTrue(open.indexOf("@_open_osfhandle(") >= 0
+            && open.indexOf("@_fdopen(i32 %descriptor") >= 0,
+            "'{triple}' does not hand the read end to the C library: {open}");
+        long kept = open.indexOf("store ptr %write.handle, ptr @ens_signal_pipe");
+        long registered = open.indexOf("@SetConsoleCtrlHandler(ptr @ens_signal_handler, i32 1)");
+        try testing.assertTrue(kept >= 0 && registered > kept,
+            "'{triple}' registers the handler before the write end is kept: {open}");
+    }
+}
+
+test "a Windows handler passes on every event no listen asked for" {
+    string text = try moduleText("x86_64-pc-windows-msvc");
+    string handler = try bodyOf(text, "i32 @ens_signal_handler");
+    try testing.assertTrue(handler.indexOf("i32 0, label %handle.interrupt") >= 0
+        && handler.indexOf("i32 1, label %handle.quit") >= 0
+        && handler.indexOf("i32 2, label %handle.hangup") >= 0
+        && handler.indexOf("i32 5, label %handle.terminate") >= 0
+        && handler.indexOf("i32 6, label %handle.terminate") >= 0,
+        "the console events are not each read as their signal: {handler}");
+    try testing.assertTrue(handler.indexOf("load atomic i32") >= 0
+        && handler.indexOf("ret i32 0") >= 0,
+        "an event nothing listens for is not passed on: {handler}");
+    long written = handler.indexOf("@WriteFile(ptr %pipe, ptr %number, i32 1");
+    long held = handler.indexOf("@Sleep(i32 -1)");
+    try testing.assertTrue(written >= 0 && held > written,
+        "the console closing does not hold the handler after the write: {handler}");
+    string listen = try bodyOf(text, "i32 @ens_signal_listen");
+    try testing.assertTrue(listen.indexOf("store atomic i32 %1") >= 0,
+        "a listen does not record the flag the handler reads: {listen}");
+}
