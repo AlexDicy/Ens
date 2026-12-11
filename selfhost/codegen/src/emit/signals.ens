@@ -1,0 +1,455 @@
+// The bridges a program hears signals through without running any of its own code inside a
+// handler. The handler of every signal a program listens for writes the signal's number as one byte
+// into a pipe and does nothing else, and the read end of that pipe is a C library stream the events
+// thread watches and reads like any other. Windows has console control events in place of signals,
+// and its handler writes the number of the signal that means the same: 2 for Ctrl+C, 3 for
+// Ctrl+Break, 1 for the console closing, and 15 for logging off or shutting down.
+import TypeRef from @ens.llvm.types;
+import Value from @ens.llvm.values;
+import @ens.llvm.globals;
+import Linkage from @ens.llvm.globals;
+import @ens.llvm.instructions;
+import AtomicOrdering from @ens.llvm.memory;
+import @ens.llvm.memory;
+import DescriptorControl from emit.nativeshapes;
+import emit.nativeshapes;
+import Win32Error from emit.errorkinds;
+import Runtime from emit.runtime;
+import RuntimeFunction from emit.runtime;
+
+// The globals the bridges share with the handler: the pipe's write end, the disposition each POSIX
+// signal had before a listen replaced it, and whether a Windows program listens for each signal.
+final class SignalGlobal {
+    static const string pipe = "ens_signal_pipe";
+    static const string saved = "ens_signal_saved";
+    static const string listening = "ens_signal_listening";
+    static const long slots = 32;
+}
+
+// The console control events Windows hands its handler, and what the handler returns for one.
+final class ConsoleEvent {
+    static const long control = 0;
+    static const long controlBreak = 1;
+    static const long close = 2;
+    static const long logoff = 5;
+    static const long shutdown = 6;
+    static const long passedOn = 0;
+    static const long handled = 1;
+}
+
+// The POSIX numbers the Windows handler writes for the console events.
+final class SignalNumber {
+    static const long hangup = 1;
+    static const long interrupt = 2;
+    static const long quit = 3;
+    static const long terminate = 15;
+}
+
+// What the signal bridges call on Windows beyond what the poller and the streams already do.
+final class Win32Signals {
+    static const long forever = 0xFFFFFFFF;
+}
+
+// The status flag a POSIX descriptor's writes stop waiting under, set through F_SETFL, which Linux
+// and Darwin number alike.
+final class StatusFlags {
+    static const long set = 4;
+}
+
+// ptr ens_signal_open(ptr error): the read end of a new signal pipe as a C library stream, with the
+// write end the handler writes to recorded, or null with the system's number written to 'error'.
+// The write end never waits, so a handler that finds the pipe full drops the byte instead, and both
+// ends are kept from every program this one starts. On Windows the handler is registered here and
+// passes every event on until a listen asks for it.
+public openRuntime(Runtime runtime) -> RuntimeFunction {
+    let type = runtime.pointerType.functionType([runtime.pointerType]);
+    let known = runtime.existing("ens_signal_open", type);
+    if (known != null) {
+        return known;
+    }
+    if (runtime.onWindows()) {
+        return windowsOpen(runtime, type);
+    }
+    return posixOpen(runtime, type);
+}
+
+posixOpen(Runtime runtime, TypeRef type) -> RuntimeFunction {
+    let makePipe = runtime.libc("pipe", runtime.int32Type.functionType([runtime.pointerType]));
+    let control = runtime.libc("fcntl",
+        runtime.int32Type.variadicFunctionType([runtime.int32Type, runtime.int32Type]));
+    let openStream = runtime.libc("fdopen",
+        runtime.pointerType.functionType([runtime.int32Type, runtime.pointerType]));
+    let closeDescriptor = runtime.libc("close",
+        runtime.int32Type.functionType([runtime.int32Type]));
+    let pipe = pipeGlobal(runtime);
+    let definition = runtime.beginDefinition("ens_signal_open", type);
+    let builder = runtime.builder;
+    let errorSlot = runtime.parameter(definition, 0);
+    let flagBlock = runtime.block(definition, "open.flag");
+    let streamBlock = runtime.block(definition, "open.stream");
+    let doneBlock = runtime.block(definition, "open.done");
+    let refusedBlock = runtime.block(definition, "open.refused");
+    let failedBlock = runtime.block(definition, "open.failed");
+    let ends = memory.buildAlloca(builder, runtime.int32Type.arrayType(2), "ends");
+    let reason = memory.buildAlloca(builder, runtime.int32Type, "reason");
+    let piped = runtime.call(makePipe, [ends], "piped");
+    memory.buildStore(builder, runtime.lastError(), reason);
+    instructions.buildCondBr(builder,
+        instructions.buildICmpEQ(builder, piped, runtime.int32(0), ""), flagBlock, refusedBlock);
+
+    builder.positionAtEnd(flagBlock);
+    let reading = memory.buildLoad(builder, runtime.int32Type, ends, "reading");
+    let writing = memory.buildLoad(builder, runtime.int32Type, runtime.offsetPointer(ends, 4, ""),
+        "writing");
+    let readKept = runtime.call(control, [reading, runtime.int32(DescriptorControl.setFlags),
+        runtime.int32(DescriptorControl.closeOnExec)], "read.kept");
+    let writeKept = runtime.call(control, [writing, runtime.int32(DescriptorControl.setFlags),
+        runtime.int32(DescriptorControl.closeOnExec)], "write.kept");
+    let nonBlocking = nativeshapes.openFlags(runtime.target.platform()).nonBlocking;
+    let writeFree = runtime.call(control, [writing, runtime.int32(StatusFlags.set),
+        runtime.int32(nonBlocking)], "write.free");
+    memory.buildStore(builder, runtime.lastError(), reason);
+    let flagged = instructions.buildAnd(builder, instructions.buildAnd(builder,
+        instructions.buildICmpSGE(builder, readKept, runtime.int32(0), ""),
+        instructions.buildICmpSGE(builder, writeKept, runtime.int32(0), ""), ""),
+        instructions.buildICmpSGE(builder, writeFree, runtime.int32(0), ""), "flagged");
+    instructions.buildCondBr(builder, flagged, streamBlock, failedBlock);
+
+    builder.positionAtEnd(streamBlock);
+    let stream = runtime.call(openStream, [reading,
+        globals.buildGlobalString(builder, "rb", ".signal.read")], "stream");
+    memory.buildStore(builder, runtime.lastError(), reason);
+    instructions.buildCondBr(builder, runtime.isNull(stream), failedBlock, doneBlock);
+
+    builder.positionAtEnd(doneBlock);
+    memory.buildStore(builder, writing, pipe);
+    memory.buildStore(builder, runtime.int32(0), errorSlot);
+    instructions.buildRet(builder, stream);
+
+    builder.positionAtEnd(failedBlock);
+    runtime.call(closeDescriptor, [memory.buildLoad(builder, runtime.int32Type, ends, "")], "");
+    runtime.call(closeDescriptor, [memory.buildLoad(builder, runtime.int32Type,
+        runtime.offsetPointer(ends, 4, ""), "")], "");
+    instructions.buildBr(builder, refusedBlock);
+
+    builder.positionAtEnd(refusedBlock);
+    memory.buildStore(builder, memory.buildLoad(builder, runtime.int32Type, reason, ""),
+        errorSlot);
+    instructions.buildRet(builder, runtime.nullPointer());
+    return runtime.endDefinition(definition);
+}
+
+// The pipe's handles are not inherited, since CreatePipe is given no security attributes, and the
+// C library takes the read end over, so closing the stream closes it.
+windowsOpen(Runtime runtime, TypeRef type) -> RuntimeFunction {
+    let createPipe = runtime.libc("CreatePipe", runtime.int32Type.functionType([
+        runtime.pointerType, runtime.pointerType, runtime.pointerType, runtime.int32Type]));
+    let closeHandle = runtime.libc("CloseHandle",
+        runtime.int32Type.functionType([runtime.pointerType]));
+    let takeHandle = runtime.libc("_open_osfhandle",
+        runtime.int32Type.functionType([runtime.int64Type, runtime.int32Type]));
+    let openStream = runtime.libc("_fdopen",
+        runtime.pointerType.functionType([runtime.int32Type, runtime.pointerType]));
+    let closeDescriptor = runtime.libc("_close",
+        runtime.int32Type.functionType([runtime.int32Type]));
+    let register = runtime.libc("SetConsoleCtrlHandler",
+        runtime.int32Type.functionType([runtime.pointerType, runtime.int32Type]));
+    let handler = handlerRuntime(runtime);
+    let pipe = pipeGlobal(runtime);
+    let definition = runtime.beginDefinition("ens_signal_open", type);
+    let builder = runtime.builder;
+    let errorSlot = runtime.parameter(definition, 0);
+    let descriptorBlock = runtime.block(definition, "open.descriptor");
+    let streamBlock = runtime.block(definition, "open.stream");
+    let registerBlock = runtime.block(definition, "open.register");
+    let doneBlock = runtime.block(definition, "open.done");
+    let refusedBlock = runtime.block(definition, "open.refused");
+    let closeBothBlock = runtime.block(definition, "open.close.both");
+    let closeDescriptorBlock = runtime.block(definition, "open.close.descriptor");
+    let noMemoryBlock = runtime.block(definition, "open.no.memory");
+    let unregisteredBlock = runtime.block(definition, "open.unregistered");
+    let reading = memory.buildAlloca(builder, runtime.pointerType, "reading");
+    let writing = memory.buildAlloca(builder, runtime.pointerType, "writing");
+    let created = runtime.call(createPipe, [reading, writing, runtime.nullPointer(),
+        runtime.int32(0)], "created");
+    let createError = runtime.lastError();
+    instructions.buildCondBr(builder,
+        instructions.buildICmpEQ(builder, created, runtime.int32(0), ""), refusedBlock,
+        descriptorBlock);
+
+    builder.positionAtEnd(refusedBlock);
+    memory.buildStore(builder, createError, errorSlot);
+    instructions.buildRet(builder, runtime.nullPointer());
+
+    builder.positionAtEnd(descriptorBlock);
+    let readHandle = memory.buildLoad(builder, runtime.pointerType, reading, "read.handle");
+    let writeHandle = memory.buildLoad(builder, runtime.pointerType, writing, "write.handle");
+    let descriptor = runtime.call(takeHandle, [instructions.buildPtrToInt(builder, readHandle,
+        runtime.int64Type, ""), runtime.int32(0)], "descriptor");
+    instructions.buildCondBr(builder,
+        instructions.buildICmpSLT(builder, descriptor, runtime.int32(0), ""), closeBothBlock,
+        streamBlock);
+
+    builder.positionAtEnd(closeBothBlock);
+    runtime.call(closeHandle, [readHandle], "");
+    runtime.call(closeHandle, [writeHandle], "");
+    instructions.buildBr(builder, noMemoryBlock);
+
+    builder.positionAtEnd(streamBlock);
+    let stream = runtime.call(openStream, [descriptor,
+        globals.buildGlobalString(builder, "rb", ".signal.read")], "stream");
+    instructions.buildCondBr(builder, runtime.isNull(stream), closeDescriptorBlock,
+        registerBlock);
+
+    builder.positionAtEnd(closeDescriptorBlock);
+    runtime.call(closeDescriptor, [descriptor], "");
+    runtime.call(closeHandle, [writeHandle], "");
+    instructions.buildBr(builder, noMemoryBlock);
+
+    builder.positionAtEnd(noMemoryBlock);
+    memory.buildStore(builder, runtime.int32(Win32Error.notEnoughMemory), errorSlot);
+    instructions.buildRet(builder, runtime.nullPointer());
+
+    builder.positionAtEnd(registerBlock);
+    memory.buildStore(builder, writeHandle, pipe);
+    let registered = runtime.call(register, [handler.function, runtime.int32(1)], "registered");
+    let registerError = runtime.lastError();
+    instructions.buildCondBr(builder,
+        instructions.buildICmpEQ(builder, registered, runtime.int32(0), ""), unregisteredBlock,
+        doneBlock);
+
+    builder.positionAtEnd(unregisteredBlock);
+    memory.buildStore(builder, registerError, errorSlot);
+    instructions.buildRet(builder, runtime.nullPointer());
+
+    builder.positionAtEnd(doneBlock);
+    memory.buildStore(builder, runtime.int32(0), errorSlot);
+    instructions.buildRet(builder, stream);
+    return runtime.endDefinition(definition);
+}
+
+// i32 ens_signal_listen(i32 signal, i32 listening): 0 once `signal` is caught by the handler when
+// `listening` is 1, or handled again as it was before the first listen when it is 0, or the system's
+// number for why it is not. A POSIX signal that a program was started ignoring is caught as well
+// while it is listened for, and ignored again afterwards. On Windows the handler is already
+// registered, so this records whether it handles the event or passes it on, and returns 0.
+public listenRuntime(Runtime runtime) -> RuntimeFunction {
+    let type = runtime.int32Type.functionType([runtime.int32Type, runtime.int32Type]);
+    let known = runtime.existing("ens_signal_listen", type);
+    if (known != null) {
+        return known;
+    }
+    if (runtime.onWindows()) {
+        return windowsListen(runtime, type);
+    }
+    return posixListen(runtime, type);
+}
+
+posixListen(Runtime runtime, TypeRef type) -> RuntimeFunction {
+    let dispose = runtime.libc("signal",
+        runtime.pointerType.functionType([runtime.int32Type, runtime.pointerType]));
+    let handler = handlerRuntime(runtime);
+    let saved = savedGlobal(runtime);
+    let definition = runtime.beginDefinition("ens_signal_listen", type);
+    let builder = runtime.builder;
+    let signal = runtime.parameter(definition, 0);
+    let catchBlock = runtime.block(definition, "listen.catch");
+    let restoreBlock = runtime.block(definition, "listen.restore");
+    let caughtBlock = runtime.block(definition, "listen.caught");
+    let restoredBlock = runtime.block(definition, "listen.restored");
+    let refusedBlock = runtime.block(definition, "listen.refused");
+    let slot = memory.buildGEP(builder, runtime.pointerType, saved, [instructions.buildZExt(
+        builder, instructions.buildAnd(builder, signal,
+            runtime.int32(SignalGlobal.slots - 1), ""), runtime.int64Type, "")], "slot");
+    instructions.buildCondBr(builder, instructions.buildICmpNE(builder,
+        runtime.parameter(definition, 1), runtime.int32(0), "listening"), catchBlock,
+        restoreBlock);
+
+    builder.positionAtEnd(catchBlock);
+    let previous = runtime.call(dispose, [signal, handler.function], "previous");
+    instructions.buildCondBr(builder, refusedDisposition(runtime, previous), refusedBlock,
+        caughtBlock);
+
+    builder.positionAtEnd(caughtBlock);
+    memory.buildStore(builder, previous, slot);
+    instructions.buildRet(builder, runtime.int32(0));
+
+    builder.positionAtEnd(restoreBlock);
+    let replaced = runtime.call(dispose, [signal,
+        memory.buildLoad(builder, runtime.pointerType, slot, "saved")], "replaced");
+    instructions.buildCondBr(builder, refusedDisposition(runtime, replaced), refusedBlock,
+        restoredBlock);
+
+    builder.positionAtEnd(restoredBlock);
+    instructions.buildRet(builder, runtime.int32(0));
+
+    builder.positionAtEnd(refusedBlock);
+    instructions.buildRet(builder, runtime.errnoValue());
+    return runtime.endDefinition(definition);
+}
+
+// Whether `signal` returned SIG_ERR, which Linux and Darwin both spell as -1.
+refusedDisposition(Runtime runtime, Value disposition) -> Value {
+    return instructions.buildICmpEQ(runtime.builder, instructions.buildPtrToInt(runtime.builder,
+        disposition, runtime.int64Type, ""), runtime.int64(-1), "refused");
+}
+
+windowsListen(Runtime runtime, TypeRef type) -> RuntimeFunction {
+    let listening = listeningGlobal(runtime);
+    let definition = runtime.beginDefinition("ens_signal_listen", type);
+    let builder = runtime.builder;
+    let slot = listeningSlot(runtime, listening, runtime.parameter(definition, 0));
+    let stored = memory.buildStore(builder, runtime.parameter(definition, 1), slot);
+    memory.setOrdering(stored, AtomicOrdering.sequentiallyConsistent);
+    memory.setAlignment(stored, 4);
+    instructions.buildRet(builder, runtime.int32(0));
+    return runtime.endDefinition(definition);
+}
+
+// The handler every listened signal runs. On POSIX it is void(i32), runs inside the signal, and
+// calls nothing but write, keeping errno as the interrupted code left it. On Windows it is
+// i32(i32), runs on a thread the system starts for the event, and returns 1 for an event a listen
+// asked for and 0 to pass any other on to the system's own handling. Windows ends the program a
+// short while after the handler returns from the console closing, a logoff or a shutdown, so for
+// those the handler waits instead, leaving the program the time the system allows to finish.
+handlerRuntime(Runtime runtime) -> RuntimeFunction {
+    if (runtime.onWindows()) {
+        return windowsHandler(runtime);
+    }
+    return posixHandler(runtime);
+}
+
+posixHandler(Runtime runtime) -> RuntimeFunction {
+    let type = runtime.voidType.functionType([runtime.int32Type]);
+    let known = runtime.existing("ens_signal_handler", type);
+    if (known != null) {
+        return known;
+    }
+    let write = runtime.libc("write", runtime.int64Type.functionType([runtime.int32Type,
+        runtime.pointerType, runtime.int64Type]));
+    let errno = runtime.errnoLocation();
+    let pipe = pipeGlobal(runtime);
+    let definition = runtime.beginDefinition("ens_signal_handler", type);
+    let builder = runtime.builder;
+    let number = memory.buildAlloca(builder, runtime.int8Type, "number");
+    let cell = runtime.call(errno, [], "errno");
+    let kept = memory.buildLoad(builder, runtime.int32Type, cell, "kept");
+    memory.buildStore(builder, instructions.buildTrunc(builder, runtime.parameter(definition, 0),
+        runtime.int8Type, ""), number);
+    runtime.call(write, [memory.buildLoad(builder, runtime.int32Type, pipe, "pipe"), number,
+        runtime.int64(1)], "");
+    memory.buildStore(builder, kept, cell);
+    instructions.buildRetVoid(builder);
+    return runtime.endDefinition(definition);
+}
+
+windowsHandler(Runtime runtime) -> RuntimeFunction {
+    let type = runtime.int32Type.functionType([runtime.int32Type]);
+    let known = runtime.existing("ens_signal_handler", type);
+    if (known != null) {
+        return known;
+    }
+    let writeFile = runtime.libc("WriteFile", runtime.int32Type.functionType([runtime.pointerType,
+        runtime.pointerType, runtime.int32Type, runtime.pointerType, runtime.pointerType]));
+    let wait = runtime.libc("Sleep", runtime.voidType.functionType([runtime.int32Type]));
+    let pipe = pipeGlobal(runtime);
+    let listening = listeningGlobal(runtime);
+    let definition = runtime.beginDefinition("ens_signal_handler", type);
+    let builder = runtime.builder;
+    let event = runtime.parameter(definition, 0);
+    let number = memory.buildAlloca(builder, runtime.int8Type, "number");
+    let written = memory.buildAlloca(builder, runtime.int32Type, "written");
+    let passBlock = runtime.block(definition, "handle.pass");
+    let chosenBlock = runtime.block(definition, "handle.chosen");
+    let writeBlock = runtime.block(definition, "handle.write");
+    let holdBlock = runtime.block(definition, "handle.hold");
+    let handledBlock = runtime.block(definition, "handle.handled");
+    let interruptBlock = runtime.block(definition, "handle.interrupt");
+    let quitBlock = runtime.block(definition, "handle.quit");
+    let hangupBlock = runtime.block(definition, "handle.hangup");
+    let terminateBlock = runtime.block(definition, "handle.terminate");
+    let choice = instructions.buildSwitch(builder, event, passBlock, 5);
+    instructions.addCase(choice, runtime.int32(ConsoleEvent.control), interruptBlock);
+    instructions.addCase(choice, runtime.int32(ConsoleEvent.controlBreak), quitBlock);
+    instructions.addCase(choice, runtime.int32(ConsoleEvent.close), hangupBlock);
+    instructions.addCase(choice, runtime.int32(ConsoleEvent.logoff), terminateBlock);
+    instructions.addCase(choice, runtime.int32(ConsoleEvent.shutdown), terminateBlock);
+    let choose = [interruptBlock, quitBlock, hangupBlock, terminateBlock];
+    let numbers = [SignalNumber.interrupt, SignalNumber.quit, SignalNumber.hangup,
+        SignalNumber.terminate];
+    for (long i = 0; i < choose.length; i++) {
+        builder.positionAtEnd(choose[i]);
+        memory.buildStore(builder, runtime.int8(numbers[i]), number);
+        instructions.buildBr(builder, chosenBlock);
+    }
+
+    builder.positionAtEnd(passBlock);
+    instructions.buildRet(builder, runtime.int32(ConsoleEvent.passedOn));
+
+    builder.positionAtEnd(chosenBlock);
+    let signal = instructions.buildZExt(builder, memory.buildLoad(builder, runtime.int8Type,
+        number, ""), runtime.int32Type, "signal");
+    let flag = memory.buildLoad(builder, runtime.int32Type,
+        listeningSlot(runtime, listening, signal), "flag");
+    memory.setOrdering(flag, AtomicOrdering.sequentiallyConsistent);
+    memory.setAlignment(flag, 4);
+    instructions.buildCondBr(builder, instructions.buildICmpEQ(builder, flag, runtime.int32(0),
+        ""), passBlock, writeBlock);
+
+    builder.positionAtEnd(writeBlock);
+    runtime.call(writeFile, [memory.buildLoad(builder, runtime.pointerType, pipe, "pipe"), number,
+        runtime.int32(1), written, runtime.nullPointer()], "");
+    instructions.buildCondBr(builder, instructions.buildICmpUGE(builder, event,
+        runtime.int32(ConsoleEvent.close), "ending"), holdBlock, handledBlock);
+
+    builder.positionAtEnd(holdBlock);
+    runtime.call(wait, [runtime.int32(Win32Signals.forever)], "");
+    instructions.buildBr(builder, handledBlock);
+
+    builder.positionAtEnd(handledBlock);
+    instructions.buildRet(builder, runtime.int32(ConsoleEvent.handled));
+    return runtime.endDefinition(definition);
+}
+
+// The write end of the pipe: a descriptor, -1 until a pipe is open, on POSIX, and a handle on
+// Windows.
+pipeGlobal(Runtime runtime) -> Value {
+    let type = runtime.onWindows() ? runtime.pointerType : runtime.int32Type;
+    let initial = runtime.onWindows() ? runtime.nullPointer() : runtime.int32(-1);
+    return programGlobal(runtime, SignalGlobal.pipe, type, initial);
+}
+
+savedGlobal(Runtime runtime) -> Value {
+    let type = runtime.pointerType.arrayType(SignalGlobal.slots as ulong);
+    return programGlobal(runtime, SignalGlobal.saved, type, type.constNull());
+}
+
+listeningGlobal(Runtime runtime) -> Value {
+    let type = runtime.int32Type.arrayType(SignalGlobal.slots as ulong);
+    return programGlobal(runtime, SignalGlobal.listening, type, type.constNull());
+}
+
+// The flag of `signal`, which is kept inside the table whatever number it is.
+listeningSlot(Runtime runtime, Value listening, Value signal) -> Value {
+    let builder = runtime.builder;
+    return memory.buildGEP(builder, runtime.int32Type, listening, [instructions.buildZExt(builder,
+        instructions.buildAnd(builder, signal, runtime.int32(SignalGlobal.slots - 1), ""),
+        runtime.int64Type, "")], "flag.slot");
+}
+
+// A global every module that uses the bridges defines alike and the linker keeps one of, since a
+// bridge a caller inlined into another module has to reach the same pipe the handler writes to.
+programGlobal(Runtime runtime, string name, TypeRef type, Value initial) -> Value {
+    let found = globals.getNamedGlobal(runtime.module, name);
+    if (found != null) {
+        return found;
+    }
+    let global = globals.addGlobal(runtime.module, type, name);
+    globals.setInitializer(global, initial);
+    globals.setLinkage(global, Linkage.linkOnceOdrSymbol);
+    globals.setAlignment(global, 8);
+    if (!runtime.onDarwin()) {
+        globals.setComdat(global, runtime.module.comdat(name));
+    }
+    return global;
+}

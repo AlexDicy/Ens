@@ -1,0 +1,87 @@
+// Tests for listening for signals with @std.process: a signal sent to this program reaches each
+// listener of it and no other, a receive waits as long as it is told, and a cancel ends it. Every
+// test sends a signal only while a listener of it is held, since the signal would otherwise end the
+// whole run. The tests run at the same time, so a test listens only for a signal it sends itself
+// or one no test sends, and a signal another test sends reaches only listeners that expect it.
+// Windows has no command that sends a console control event to one program, so there the tests
+// that send one return at once.
+import @std.testing;
+import TestFailure from @std.testing;
+import @std.process;
+import Signal from @std.process;
+import SignalListener from @std.process;
+import ProcessError from @std.process;
+import @std.tasks;
+import Cancelled from @std.tasks;
+import TimedOut from @std.tasks;
+import process.support;
+
+// Sends `name` to this program from a shell it starts, whose parent this program is.
+send(string name) throws ProcessError, TestFailure {
+    let sent = try process.runShell("kill -{name} $PPID");
+    try testing.assertTrue(sent.status.succeeded(), "'kill -{name}' failed: {sent.status}");
+}
+
+test "a listener receives a signal sent to this program" {
+    if (support.onWindows()) {
+        return;
+    }
+    let listener = try process.listen([Signal.Interrupt]);
+    try send("INT");
+    try testing.assertEqual(try listener.receive(), Signal.Interrupt);
+}
+
+test "every listener of a signal receives each arrival" {
+    if (support.onWindows()) {
+        return;
+    }
+    let first = try process.listen([Signal.Hangup]);
+    let second = try process.listen([Signal.Hangup, Signal.Hangup]);
+    try send("HUP");
+    try testing.assertEqual(try first.receive(), Signal.Hangup);
+    try testing.assertEqual(try second.receive(), Signal.Hangup);
+}
+
+test "a listener receives only the signals it listens for" {
+    if (support.onWindows()) {
+        return;
+    }
+    let quitting = try process.listen([Signal.Quit]);
+    let terminating = try process.listen([Signal.Terminate]);
+    try send("QUIT");
+    try testing.assertEqual(try quitting.receive(), Signal.Quit);
+    try testing.assertEqual(try terminating.receive(50), null);
+}
+
+test "a listener waits on a task of its own while the test goes on" {
+    if (support.onWindows()) {
+        return;
+    }
+    let listener = try process.listen([Signal.Interrupt]);
+    Signal? received = try tasks.scope((scope) -> {
+        let waiting = scope.start(() -> try listener.receive(10000));
+        try send("INT");
+        return try waiting.await();
+    });
+    try testing.assertEqual(received, Signal.Interrupt);
+}
+
+test "a receive with a time limit returns null once it passed with no signal" {
+    let listener = try process.listen([Signal.Terminate]);
+    try testing.assertEqual(try listener.receive(0), null);
+    try testing.assertEqual(try listener.receive(20), null);
+}
+
+test "a receive in a cancelled task ends with 'Cancelled'" {
+    let listener = try process.listen([Signal.Terminate]);
+    try testing.assertEqual(try timedReceive(listener),
+        "the time limit of 20 milliseconds passed before the work finished, caused by a "
+        + "cancelled receive: true");
+}
+
+timedReceive(SignalListener listener) -> string throws Cancelled {
+    let received = try tasks.withTimeout(20, (scope) -> try listener.receive());
+    return "received {received}";
+} catch (TimedOut stopped) {
+    return "{stopped.message}, caused by a cancelled receive: {stopped.cause is Cancelled}";
+}
